@@ -81,9 +81,12 @@ var preApprovedTurfTools = []string{
 	// setting (server-annotated read-only). drift turns the engine's drift
 	// detection on or off and changes its settings; it changes no infrastructure
 	// and no state, so it is not destructive, and the server's own description
-	// keeps it to the user's words.
+	// keeps it to the user's words. drift_sources lists the drift sources the
+	// engine's operator registered (server-annotated read-only): it binds and
+	// registers nothing.
 	"turf_watch",
 	"turf_drift",
+	"turf_drift_sources",
 	// Runs. up, destroy, refresh, import and invoke each start a convergence and
 	// stop at round 1's plan gate: they submit, and plan and apply nothing. No
 	// start verb approves anything up front. The server marks destroy

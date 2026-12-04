@@ -1958,3 +1958,92 @@ func TestConsoleLinkIsShownFirst(t *testing.T) {
 		t.Fatalf("turf_open expansion missing the console link:\n%s", shown)
 	}
 }
+
+// Drift sources (1.6). The fixtures are written as the v1.6.0 server's
+// driftSourcesResult and driftSettingsFact spell them (no engine with a
+// registered source was at hand to record from).
+const (
+	driftSourcesTwo = `{"sources":[
+		{"name":"prod-us-west-2","description":"EKS prod, us-west-2","providers":[
+			{"provider":"registry.opentofu.org/hashicorp/kubernetes","heard":"heard 4m ago"},
+			{"provider":"registry.opentofu.org/hashicorp/helm","heard":"never heard"}],
+			"workspaces":2,"post":"/turf.Signals/prod-us-west-2/Post","watch_set":"/turf.Signals/prod-us-west-2/WatchSet"},
+		{"name":"prod-us-east-1","providers":[
+			{"provider":"registry.opentofu.org/hashicorp/kubernetes","heard":"heard under a minute ago"}],
+			"workspaces":1,"post":"/turf.Signals/prod-us-east-1/Post","watch_set":"/turf.Signals/prod-us-east-1/WatchSet"}],
+		"note":"A workspace binds one of its provider configurations to a source with drift({ sources: [{ source, provider }] })."}`
+	driftSourcesNone = `{"sources":[],"note":"No drift source is registered on this engine."}`
+
+	driftConfiguredWithSources = `{"outcome":"configured","workspace_alias":"prod",
+		"settings":{"settle":30,"sweep":3600,"sources":[
+			{"source":"prod-us-west-2","provider":"provider[\"registry.opentofu.org/hashicorp/kubernetes\"]","description":"EKS prod, us-west-2","heard":"heard 4m ago","post":"/turf.Signals/prod-us-west-2/Post","watch_set":"/turf.Signals/prod-us-west-2/WatchSet"},
+			{"source":"retired","provider":"provider[\"registry.opentofu.org/hashicorp/kubernetes\"].east","heard":"not registered","post":"/turf.Signals/retired/Post","watch_set":"/turf.Signals/retired/WatchSet"}]},
+		"ended":true,"note":"Call watch to wait for drift."}`
+)
+
+func TestDriftSources_Lines(t *testing.T) {
+	out := plainNorm(renderWithArgs("turf_drift_sources", driftSourcesTwo, `{}`, service.StaticSessionState{}, 10))
+	for _, want := range []string{
+		"List Drift Sources",
+		"2 sources",
+		"prod-us-west-2 · EKS prod, us-west-2 · 2 workspaces",
+		"registry.opentofu.org/hashicorp/kubernetes · heard 4m ago",
+		"registry.opentofu.org/hashicorp/helm · never heard",
+		"prod-us-east-1 · 1 workspace",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("drift_sources missing %q:\n%s", want, out)
+		}
+	}
+	for _, never := range []string{"turf.Signals", "binds one of its"} {
+		if strings.Contains(out, never) {
+			t.Errorf("drift_sources draws %q (the operator's paths and the agent's note are not drawn):\n%s", never, out)
+		}
+	}
+
+	none := plainNorm(renderWithArgs("turf_drift_sources", driftSourcesNone, `{"provider":"hashicorp/kubernetes"}`, hiddenState{}, 1))
+	if !strings.Contains(none, "List Drift Sources hashicorp/kubernetes · none registered") {
+		t.Errorf("drift_sources, none: %q", none)
+	}
+}
+
+func TestDriftConfig_Sources(t *testing.T) {
+	out := plainNorm(renderWithArgs("turf_drift", driftConfiguredWithSources, `{"workspace_alias":"prod"}`, service.StaticSessionState{}, 10))
+	for _, want := range []string{
+		"Configure Drift prod · detection on · settle 30s · sweep 1h · 2 sources",
+		`provider["registry.opentofu.org/hashicorp/kubernetes"] → prod-us-west-2 · EKS prod, us-west-2 · heard 4m ago`,
+		`provider["registry.opentofu.org/hashicorp/kubernetes"].east → retired · not registered`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("drift with sources missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "turf.Signals") || strings.Contains(out, "Call watch") {
+		t.Errorf("drift with sources draws the watcher's paths or the note:\n%s", out)
+	}
+}
+
+func TestInit_BySource(t *testing.T) {
+	const pinned = "oci://ghcr.io/turfbuild/turf-examples/package//terraform/aws/lambda-fleet?digest=sha256:e994cd5ae4dc6c00922c4ea2736b970affa8d4229af265420e60dd8de3caf066"
+	content := `{"config_alias":"fleet","path":"","config_source":"` + pinned + `","requested_source":"oci://ghcr.io/turfbuild/turf-examples/package//terraform/aws/lambda-fleet?tag=1.1.0",
+		"backend":{"type":"local","defaulted":true},"workspace":"default"}`
+	out := plainNorm(renderWithArgs("turf_init", content, `{"source":"oci://ghcr.io/turfbuild/turf-examples/package//terraform/aws/lambda-fleet?tag=1.1.0","config_alias":"fleet"}`, hiddenState{}, 1))
+	if !strings.Contains(out, "Init Configuration fleet · "+pinned[:40]) {
+		t.Errorf("init by source, alias: %q", out)
+	}
+
+	unnamed := `{"config_alias":"default","config_source":"` + pinned + `","backend":{"type":"local","defaulted":true},"workspace":"default"}`
+	out = plainNorm(renderWithArgs("turf_init", unnamed, `{"source":"x"}`, hiddenState{}, 1))
+	if !strings.Contains(out, "Init Configuration "+pinned[:40]) {
+		t.Errorf("init by source, unnamed: %q", out)
+	}
+
+	// Running, and a failed call, lead with the source the request named.
+	msg := &types.Message{
+		ToolStatus: types.ToolStatusRunning,
+		ToolCall:   tools.ToolCall{Function: tools.FunctionCall{Name: "turf_init", Arguments: `{"source":"oci://ghcr.io/acme/pkg?tag=1"}`}},
+	}
+	if got := errorTarget(msg); got != "oci://ghcr.io/acme/pkg?tag=1" {
+		t.Errorf("init by source, target %q", got)
+	}
+}

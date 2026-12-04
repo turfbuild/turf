@@ -58,11 +58,13 @@ engine stop` (`brew services stop turf` for the service), then `brew uninstall
 turf`.
 
 The server alone also installs through npx, with no Homebrew and no `turf` CLI
-(Node 18 or later; macOS or Linux). One command registers it with your agents,
-and its first start downloads it:
+(Node 18 or later; macOS or Linux). Run two commands in a terminal. The first
+downloads Turf (about a minute) and accepts the license terms; the second
+registers the server with your agents:
+`npx -y @turfbuild/turf-mcp-server license accept`, then
 `npx add-mcp@2 @turfbuild/turf-mcp-server --name turf -g`.
-Without the CLI, accept the license terms with
-`npx -y @turfbuild/turf-mcp-server license accept`.
+Let the first finish in the terminal: an agent that starts the server before
+the download is done may give up on it.
 
 ## The local engine
 

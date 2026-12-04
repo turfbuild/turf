@@ -113,6 +113,7 @@ func turfToolRenderers() map[string]tool.Builder {
 		"turf_delete":            builder(renderWorkspaceDelete),
 		"turf_drift":             builder(renderDriftConfig),
 		"turf_watch":             builder(renderWatch),
+		"turf_drift_sources":     builder(renderDriftSources),
 		"turf_up":                builder(renderConvergence),
 		"turf_destroy":           builder(renderConvergence),
 		"turf_refresh":           builder(renderConvergence),
@@ -316,7 +317,7 @@ func argInt(msg *types.Message, key string) int {
 // Arg names track the server tool structs in turf-mcp-server's internal/tools package,
 // and TestTurfToolTargetArgsMatchServerSchemas holds them to the live input schemas.
 var turfToolTargetArgs = map[string][]string{
-	"init":              {"path", "config_alias"},
+	"init":              {"path", "source", "config_alias"},
 	"open":              {"workspace_name", "config_alias"},
 	"close":             {"workspace_alias"},
 	"delete":            {"workspace_name"},
@@ -2737,6 +2738,20 @@ type driftSettingsView struct {
 	Settle  float64 `json:"settle"`
 	Sweep   any     `json:"sweep"`
 	Confirm string  `json:"confirm,omitempty"`
+	// Sources is the drift sources the workspace binds (1.6), one per provider
+	// configuration.
+	Sources []driftBindingView `json:"sources,omitempty"`
+}
+
+// driftBindingView is one binding as a drift result shows it: the workspace's
+// provider configuration, the drift source it is bound to, and when the engine
+// last heard that source ("not registered" once the operator removed it). The
+// watcher's paths (post, watch_set) are the operator's, not drawn.
+type driftBindingView struct {
+	Source      string `json:"source"`
+	Provider    string `json:"provider"`
+	Description string `json:"description,omitempty"`
+	Heard       string `json:"heard,omitempty"`
 }
 
 type driftConfigView struct {
@@ -2955,7 +2970,98 @@ func renderDriftConfig(msg *types.Message, s spinner.Spinner, ss service.Session
 	if w := driftSettingsWords(d.Settings); w != "" {
 		summary += dot() + w
 	}
-	return line(msg, s, summary, width)
+	var detail []string
+	if d.Settings != nil && len(d.Settings.Sources) > 0 {
+		summary += dot() + muted(plural(len(d.Settings.Sources), "source", "sources"))
+		for _, b := range d.Settings.Sources {
+			detail = append(detail, driftBindingRow(b))
+		}
+	}
+	return lineWithDetail(msg, s, ss, summary, detail, width)
+}
+
+// plural is "1 source" or "3 sources".
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
+}
+
+// driftBindingRow is one binding: provider → source, what the register says of
+// the source, and when it was last heard.
+func driftBindingRow(b driftBindingView) string {
+	row := addr(b.Provider) + muted(" → ") + bold(b.Source, styles.Accent)
+	if b.Description != "" {
+		row += dot() + muted(b.Description)
+	}
+	if b.Heard != "" {
+		row += dot() + driftHeardWord(b.Heard)
+	}
+	return row
+}
+
+// driftHeardWord colors when a source was last heard, in the server's words: a
+// source the operator removed is an error, one no watcher has posted for yet is a
+// warning, any other ("heard 4m ago") is muted.
+func driftHeardWord(heard string) string {
+	switch heard {
+	case "not registered":
+		return colored(heard, styles.Error)
+	case "never heard":
+		return colored(heard, styles.Warning)
+	}
+	return muted(heard)
+}
+
+// --- turf_drift_sources -----------------------------------------------------
+//
+// drift_sources lists the drift sources the engine's operator registered: the
+// clusters, or accounts and regions, a watcher reports changes for. The line
+// counts them; expanded, one row per source with the provider types it covers,
+// when each was last heard, and how many workspaces bind it. The watcher's paths
+// and the note are the operator's and the agent's, not drawn.
+
+type driftSourcesView struct {
+	Sources []struct {
+		Name        string `json:"name"`
+		Description string `json:"description,omitempty"`
+		Providers   []struct {
+			Provider string `json:"provider"`
+			Heard    string `json:"heard"`
+		} `json:"providers"`
+		Workspaces int `json:"workspaces"`
+	} `json:"sources"`
+}
+
+func renderDriftSources(msg *types.Message, s spinner.Spinner, ss service.SessionStateReader, width, _ int) string {
+	if running(msg) {
+		return line(msg, s, targetBody(argString(msg, "provider")), width)
+	}
+	var v driftSourcesView
+	if !parseContent(msg, &v) {
+		return fallbackLine(msg, s, ss, width)
+	}
+	summary := muted("none registered")
+	if n := len(v.Sources); n > 0 {
+		summary = muted(plural(n, "source", "sources"))
+	}
+	if p := argString(msg, "provider"); p != "" {
+		summary = addr(p) + dot() + summary
+	}
+	var detail []string
+	for _, src := range v.Sources {
+		row := bold(src.Name, styles.Accent)
+		if src.Description != "" {
+			row += dot() + muted(src.Description)
+		}
+		row += dot() + muted(plural(src.Workspaces, "workspace", "workspaces"))
+		detail = append(detail, row)
+		for _, p := range src.Providers {
+			detail = append(detail, "  "+addr(p.Provider)+dot()+driftHeardWord(p.Heard))
+		}
+	}
+	return lineWithDetail(msg, s, ss, summary, detail, width)
 }
 
 // unwatchedReason is why nothing watches a workspace, cut from an unwatched
@@ -3062,6 +3168,9 @@ type initView struct {
 	// "default" for the unnamed configuration (defaultAlias).
 	ConfigAlias string `json:"config_alias"`
 	Path        string `json:"path"`
+	// ConfigSource is the configuration taken by reference (1.6): the OCI
+	// package, its tag pinned to a digest. Such a configuration has no Path.
+	ConfigSource string `json:"config_source,omitempty"`
 	// Scratch marks a turf-allocated temporary directory (no path was given), so
 	// nothing here outlives the session.
 	Scratch bool `json:"scratch,omitempty"`
@@ -3105,13 +3214,23 @@ func renderInit(msg *types.Message, s spinner.Spinner, ss service.SessionStateRe
 		target = c.Path
 	}
 	if target == "" {
+		target = c.ConfigSource
+	}
+	if target == "" {
 		target = argString(msg, "path")
 	}
+	if target == "" {
+		target = argString(msg, "source")
+	}
 	summary := targetBody(target)
-	// Surface the configuration directory — the workflow's durable identity —
-	// when the alias led the line.
+	// Surface the configuration directory, or the package a configuration taken
+	// by reference came from — the workflow's durable identity — when the alias
+	// led the line.
 	if c.Path != "" && c.Path != target {
 		summary = appendDot(summary, muted(c.Path))
+	}
+	if c.ConfigSource != "" && c.ConfigSource != target {
+		summary = appendDot(summary, muted(c.ConfigSource))
 	}
 	if c.Scratch {
 		summary = appendDot(summary, muted("scratch"))

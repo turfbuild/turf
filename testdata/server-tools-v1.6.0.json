@@ -5,6 +5,7 @@
  "delete": {"readOnlyHint": false, "destructiveHint": true},
  "destroy": {"readOnlyHint": false, "destructiveHint": true},
  "drift": {"readOnlyHint": false, "destructiveHint": false},
+ "drift_sources": {"readOnlyHint": true, "destructiveHint": false},
  "import": {"readOnlyHint": false, "destructiveHint": false},
  "init": {"readOnlyHint": false, "destructiveHint": false},
  "invoke": {"readOnlyHint": false, "destructiveHint": false},
