@@ -95,6 +95,8 @@ var turfToolInfo = map[string]struct {
 	// detection on or off, and waiting for what it finds
 	"drift": {"drift", "Configure Drift"},
 	"watch": {"drift", "Watch for Drift"},
+	// drift_sources lists the sources drift's bindings name.
+	"drift_sources": {"drift", "List Drift Sources"},
 	// run — the calls that start a convergence and stop at round 1's plan gate.
 	"up":      {"run", "Up"},
 	"destroy": {"run", "Destroy"},

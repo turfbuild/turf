@@ -265,11 +265,11 @@ func recordedServerTools(t *testing.T, release string) map[string]tools.Tool {
 
 // TestPermissionListsMatchRecordedServer is the offline half of
 // TestPermissionListsMatchServerAnnotations: the same checks against the tool list
-// the v1.5.0 server returned, recorded. CI has no server, so the live test skips
+// the v1.6.0 server returned, recorded. CI has no server, so the live test skips
 // there; this one fails CI when the lists fall out of step with the release they
 // ship with. Re-record the file when the server's tool set or annotations change.
 func TestPermissionListsMatchRecordedServer(t *testing.T) {
-	checkPermissionsAgainst(t, recordedServerTools(t, "v1.5.0"))
+	checkPermissionsAgainst(t, recordedServerTools(t, "v1.6.0"))
 }
 
 // checkPermissionsAgainst asserts the permission lists match a server's tool list.
