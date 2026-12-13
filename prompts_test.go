@@ -30,6 +30,39 @@ func TestServerPromptArgs(t *testing.T) {
 	}
 }
 
+// --stack reaches the agent in the prompt's instructions argument, ahead of the
+// user's words: the server has no argument for it, and its deployment skill says
+// what init's stack and open's config_alias do. The text is pinned: it is the only
+// thing that carries the name from one run to the next.
+func TestStackInstructions(t *testing.T) {
+	const lead = `The stack is "network" (--stack): call init with stack "network", and open with config_alias "network". Use no other name, and do not leave it out.`
+	for _, tc := range []struct {
+		name, stack, words, want string
+	}{
+		{"no stack, no words", "", "", ""},
+		{"no stack leaves the words alone", "", " use env/staging.tfvars ", " use env/staging.tfvars "},
+		{"a stack alone", "network", "", lead},
+		{"a stack and blank words", "network", " \t", lead},
+		{"a stack leads the words", "network", "use env/staging.tfvars", lead + "\n\nuse env/staging.tfvars"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := stackInstructions(tc.stack, tc.words); got != tc.want {
+				t.Errorf("stackInstructions(%q, %q) =\n%q, want\n%q", tc.stack, tc.words, got, tc.want)
+			}
+		})
+	}
+
+	// As the subcommands build the prompt's arguments: with no stack they are what
+	// the TUI's /up builds (TestWithTurfPromptArgs), and config_path is untouched.
+	want := map[string]string{"config_path": "/w", "instructions": lead + "\n\nreplace the vpc"}
+	if got := serverPromptArgs("/w", stackInstructions("network", "replace the vpc")); !maps.Equal(got, want) {
+		t.Errorf("serverPromptArgs with a stack = %v, want %v", got, want)
+	}
+	if got := serverPromptArgs("/w", stackInstructions("", "")); !maps.Equal(got, map[string]string{"config_path": "/w"}) {
+		t.Errorf("serverPromptArgs with no stack = %v, want config_path alone", got)
+	}
+}
+
 // F9 (rc.1 acceptance): the stock slash command handed "/destroy staging: use
 // env/staging.tfvars" to config_path. The TUI's /up and /destroy must build the
 // same arguments `turf up` and `turf destroy` do, and leave other prompts alone.
