@@ -93,6 +93,22 @@ configuration's own settings (a profile or a kubeconfig path that belongs to
 that directory) go in its `mise.toml` or `mise.local.toml`, with
 [mise](https://mise.jdx.dev) installed.
 
+## The console
+
+The engine also runs the Turf console, a read-only web view of every workspace's
+runs, rounds, plans and approvals, at http://127.0.0.1:8873. Your agent gives you
+links into it. Only you can open it, so sign your browser in once, in a terminal:
+
+```sh
+npx -y @turfbuild/turf-mcp-server engine console            # opens the console, signed in
+npx -y @turfbuild/turf-mcp-server engine console '<link>'   # lands on the page your agent linked to
+npx -y @turfbuild/turf-mcp-server engine console --print    # prints the sign-in link instead (for ssh -L)
+```
+
+The browser keeps a cookie, so links open directly from then on. The console runs
+while the engine does: if it does not answer, the next tool call that needs the
+engine starts both.
+
 ## First start and upgrades
 
 - The first start takes about a minute: npm downloads about 180 MB and unpacks
