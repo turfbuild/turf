@@ -1,0 +1,23 @@
+{
+  "workspace_alias": "default",
+  "config_alias": "network",
+  "config_path": "/work/network",
+  "workspace_name": "default",
+  "backend_type": "local",
+  "state_path": "/work/network/terraform.tfstate",
+  "stack": "network",
+  "workspace_id": "network.default",
+  "identity": {
+    "bindings": [
+      {
+        "variable": "aws_identity_token",
+        "token": "aws",
+        "audience": [
+          "sts.amazonaws.com"
+        ]
+      }
+    ],
+    "note": "the engine is not running, so its issuer and the tokens' subject are not known yet: status shows them once it is"
+  },
+  "resource_count": 0
+}

@@ -1,0 +1,30 @@
+{
+  "convergence_id": "p-4b33863c",
+  "workspace_alias": "default",
+  "lineage": "f273cb1e-0eb0-177d-d253-b4476d318dee",
+  "stack": "network",
+  "workspace_id": "network.default",
+  "console_url": "http://127.0.0.1:8879/w/network.default?round=p-4b33863c",
+  "kind": "up",
+  "outcome": "awaiting_plan",
+  "round": 1,
+  "expires_at": "2026-12-14T22:37:15Z",
+  "rounds": [
+    {
+      "round": 1,
+      "round_id": "p-4b33863c",
+      "status": "awaiting_plan",
+      "planned": 0,
+      "deferred": 0,
+      "applied": 0
+    }
+  ],
+  "note": "Round 1 waits at its plan gate: nothing is planned yet. Call plan with convergence_id p-4b33863c to plan it (refresh false plans against the state as recorded; replace forces a replace of the addresses named — this round's options alone). The round plans the .tf files as they stand when plan is called; variable values, var files and overlays are the start verb's. To change those, or to start over, call up again, which supersedes this convergence; cancel ends it now. The Turf console shows round 1 at http://127.0.0.1:8879/w/network.default?round=p-4b33863c: give the user that link.",
+  "ended": false,
+  "next": {
+    "tool": "plan",
+    "args": {
+      "convergence_id": "p-4b33863c"
+    }
+  }
+}

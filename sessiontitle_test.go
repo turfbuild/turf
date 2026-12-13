@@ -494,6 +494,32 @@ func TestCuratorLabelsFromWorkspaceOpenOnResume(t *testing.T) {
 	}
 }
 
+// A named stack (1.7) needs no rung of its own: init's config_alias defaults to
+// the stack's name, so the session is labelled by it, and an alias of another
+// name still wins. The results are the 1.7 server's, recorded (stackFixture).
+func TestCuratorLabelsANamedStack(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, fixture, want string
+	}{
+		{"init names the stack", "turf_init", "init-stack.json", "network · init"},
+		{"an alias of another name wins", "turf_init", "init-stack-alias.json", "web · init"},
+		{"open on resume", "turf_open", "open-after.json", "network · init"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newSessionTitleCurator(nil)
+			sess := session.New()
+			ctx := context.Background()
+			c.OnRunStart(ctx, sess)
+
+			c.OnEvent(ctx, sess, respEvent(tc.tool, stackFixture(t, tc.fixture)))
+
+			if got := sess.Title; got != tc.want {
+				t.Errorf("title = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestCuratorRetitlesEndToEnd drives OnEvent through fixture core's recorded
 // deploy — two rounds, the second planning what the first deferred — and asserts the
 // exact title lands via the emitter at each step.

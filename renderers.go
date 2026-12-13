@@ -314,10 +314,13 @@ func argInt(msg *types.Message, key string) int {
 // picks in its running(msg) branch; errorTarget uses it to give a failed line the same
 // lead context a successful one has. Tools absent here (up, destroy, refresh, import,
 // state_list, skills) fall back to the workspace alias (or nothing, for zero-arg skills).
+// init leads with the stack it was asked to name (1.7): a named stack's line leads
+// with that name once init succeeds (config_alias defaults to it), and a refused
+// name is then the first thing on the error line.
 // Arg names track the server tool structs in turf-mcp-server's internal/tools package,
 // and TestTurfToolTargetArgsMatchServerSchemas holds them to the live input schemas.
 var turfToolTargetArgs = map[string][]string{
-	"init":              {"path", "source", "config_alias"},
+	"init":              {"stack", "path", "source", "config_alias"},
 	"open":              {"workspace_name", "config_alias"},
 	"close":             {"workspace_alias"},
 	"delete":            {"workspace_name"},
@@ -851,6 +854,9 @@ func planRowAddr(address, deposedKey string) string {
 type convergenceView struct {
 	ConvergenceID  string `json:"convergence_id"`
 	WorkspaceAlias string `json:"workspace_alias"`
+	// WorkspaceID is a named stack's workspace as the engine knows it (1.7),
+	// <stack>.<workspace name>; absent for a workspace of no stack.
+	WorkspaceID string `json:"workspace_id,omitempty"`
 	// Kind is up, destroy, refresh, import or invoke: what started the convergence.
 	// apply and cancel report the kind of the convergence they act on.
 	Kind string `json:"kind"`
@@ -1104,9 +1110,11 @@ func convergenceRunningWord(msg *types.Message) string {
 func convergenceSummary(msg *types.Message, c convergenceView) string {
 	var summary string
 	// The alias is set only when several workspaces are open, so the default is noise
-	// here — the same rule the session title applies (see sessionLabel).
-	if c.WorkspaceAlias != "" && c.WorkspaceAlias != defaultWorkspaceName {
-		summary = addr(c.WorkspaceAlias)
+	// here — the same rule the session title applies (see sessionLabel). A named
+	// stack's workspace has an id that says more than "default", and leads in its
+	// place (workspaceName).
+	if lead := workspaceName(c.WorkspaceAlias, "", c.WorkspaceID); lead != "" && lead != defaultWorkspaceName {
+		summary = addr(lead)
 	}
 	if c.ConvergenceID != "" {
 		summary = appendDot(summary, addr(c.ConvergenceID))
@@ -2081,6 +2089,11 @@ type workspaceOpenView struct {
 	StatePath string `json:"state_path,omitempty"`
 	// Lineage and Serial identify the statefile; absent until one exists.
 	Lineage string `json:"lineage,omitempty"`
+	// WorkspaceID is a named stack's workspace as the engine knows it (1.7),
+	// <stack>.<workspace name>, in place of the lineage; absent for a workspace
+	// of no stack. Identity is the workspace's identity token bindings.
+	WorkspaceID string        `json:"workspace_id,omitempty"`
+	Identity    *identityView `json:"identity,omitempty"`
 	// ConsoleURL is the workspace's page in the Turf console, when the server
 	// knows a console and a statefile exists.
 	ConsoleURL    string               `json:"console_url,omitempty"`
@@ -2147,7 +2160,7 @@ func renderWorkspaceOpen(msg *types.Message, s spinner.Spinner, ss service.Sessi
 		return fallbackLine(msg, s, ss, width)
 	}
 
-	summary := addr(workspaceName(w.WorkspaceAlias, w.WorkspaceName))
+	summary := workspaceLead(w.WorkspaceAlias, w.WorkspaceName, w.WorkspaceID)
 	if w.BackendType != "" {
 		summary += dot() + keyword(w.BackendType)
 	}
@@ -2172,6 +2185,7 @@ func renderWorkspaceOpen(msg *types.Message, s spinner.Spinner, ss service.Sessi
 	if w.ConsoleURL != "" {
 		detail = append(detail, section("console"), "  "+muted(w.ConsoleURL))
 	}
+	detail = append(detail, identityLines(w.Identity, "")...)
 	if len(w.Planfiles) > 0 {
 		detail = append(detail, section("planfiles"))
 		for _, p := range w.Planfiles {
@@ -2254,6 +2268,8 @@ type workspaceShowView struct {
 		WorkspaceName  string               `json:"workspace_name"`
 		BackendType    string               `json:"backend_type,omitempty"`
 		StatePath      string               `json:"state_path,omitempty"`
+		WorkspaceID    string               `json:"workspace_id,omitempty"`
+		Identity       *identityView        `json:"identity,omitempty"`
 		OpenedAt       string               `json:"opened_at"`
 		Convergence    *convergenceFactView `json:"convergence,omitempty"`
 		Planfiles      []planfileFactView   `json:"planfiles,omitempty"`
@@ -2277,7 +2293,7 @@ func renderWorkspaceShow(msg *types.Message, s spinner.Spinner, ss service.Sessi
 		summary = muted("none open")
 	case 1:
 		w := r.Workspaces[0]
-		summary = addr(workspaceName(w.WorkspaceAlias, w.WorkspaceName))
+		summary = workspaceLead(w.WorkspaceAlias, w.WorkspaceName, w.WorkspaceID)
 		if w.ConfigPath != "" {
 			summary += dot() + muted(w.ConfigPath)
 		}
@@ -2290,7 +2306,7 @@ func renderWorkspaceShow(msg *types.Message, s spinner.Spinner, ss service.Sessi
 
 	var detail []string
 	for _, w := range r.Workspaces {
-		row := addr(workspaceName(w.WorkspaceAlias, w.WorkspaceName))
+		row := workspaceLead(w.WorkspaceAlias, w.WorkspaceName, w.WorkspaceID)
 		if w.BackendType != "" {
 			row += dot() + muted(w.BackendType)
 		}
@@ -2307,6 +2323,7 @@ func renderWorkspaceShow(msg *types.Message, s spinner.Spinner, ss service.Sessi
 		for _, p := range w.Planfiles {
 			detail = append(detail, "  "+planfileFactLine(p))
 		}
+		detail = append(detail, identityLines(w.Identity, "  ")...)
 		if d := driftBlockLine(w.Drift); d != "" {
 			detail = append(detail, "  "+d)
 			detail = append(detail, driftNoticeLines(w.Drift, "    ")...)
@@ -2329,11 +2346,87 @@ func renderWorkspaceShow(msg *types.Message, s spinner.Spinner, ss service.Sessi
 //
 // Unlike the session title's sessionLabel, "default" is kept here: a workspace line
 // reports one specific call, and the default workspace really is what it opened.
-func workspaceName(alias, name string) string {
+//
+// A named stack's workspace (1.7) also has an id, <stack>.<workspace name>, which
+// is how the engine, the console and an identity token's subject know it. An alias
+// the caller chose still leads. The unnamed alias "default" gives way to the id:
+// "network.production" tells two stacks' default workspaces apart, and "default"
+// does not. A workspace of no stack has no id and is named as before.
+func workspaceName(alias, name, id string) string {
+	if alias != "" && alias != defaultAlias {
+		return alias
+	}
+	if id != "" {
+		return id
+	}
 	if alias != "" {
 		return alias
 	}
 	return name
+}
+
+// workspaceLead opens an open or status line with the workspace's name
+// (workspaceName). When an alias the caller chose leads and the workspace is a
+// named stack's, the id follows it, muted, so the line still says which stack.
+func workspaceLead(alias, name, id string) string {
+	lead := workspaceName(alias, name, id)
+	out := addr(lead)
+	if id != "" && id != lead {
+		out += dot() + muted(id)
+	}
+	return out
+}
+
+// identityView is a workspace's identity token bindings as open and status report
+// them (1.7): each root variable bound to a token the configuration declares, and
+// what the engine will mint for them — its issuer URL, and the subject of a plan's
+// token and an apply's. Note stands in for the issuer or the subjects when they
+// are not known yet (the engine is not running, it issues no tokens, or the stack
+// is unnamed and nothing is applied). Never a token.
+type identityView struct {
+	Bindings []struct {
+		Variable string   `json:"variable"`
+		Token    string   `json:"token"`
+		Audience []string `json:"audience,omitempty"`
+	} `json:"bindings"`
+	Issuer       string `json:"issuer,omitempty"`
+	PlanSubject  string `json:"plan_subject,omitempty"`
+	ApplySubject string `json:"apply_subject,omitempty"`
+	Note         string `json:"note,omitempty"`
+}
+
+// identityLines is the identity block of an open or status expansion: one row per
+// binding (variable ← token label · its audience), then the issuer and the two
+// subjects, then the server's note, muted. It is everything a cloud's trust policy
+// names, which is why it is drawn in full: people copy the issuer and the subjects
+// from here. Each is the last thing on a row of its own, so when a narrow terminal
+// wraps the row the value continues on the next line and is never cut (line()
+// wraps to width, it does not truncate; TestIdentity_WholeAtNarrowWidth).
+func identityLines(id *identityView, indent string) []string {
+	if id == nil {
+		return nil
+	}
+	out := []string{indent + section("identity")}
+	for _, b := range id.Bindings {
+		row := indent + "  " + addr(b.Variable) + muted(" ← ") + bold(b.Token, styles.Accent)
+		if len(b.Audience) > 0 {
+			row += dot() + muted("audience "+strings.Join(b.Audience, ", "))
+		}
+		out = append(out, row)
+	}
+	for _, fact := range []struct{ label, value string }{
+		{"issuer", id.Issuer},
+		{"plan subject", id.PlanSubject},
+		{"apply subject", id.ApplySubject},
+	} {
+		if fact.value != "" {
+			out = append(out, indent+"  "+muted(fact.label+" ")+fact.value)
+		}
+	}
+	if id.Note != "" {
+		out = append(out, indent+"  "+muted(id.Note))
+	}
+	return out
 }
 
 // --- turf_state_list --------------------------------------------------------
@@ -2361,6 +2454,14 @@ type stateResourceView struct {
 	// create-before-destroy replace. They are still real infrastructure and still cost
 	// money, so a state listing has to admit they exist.
 	Deposed []string `json:"deposed,omitempty"`
+	// ProviderName, ProviderAlias and ProviderKey name the provider instance the
+	// resource is bound to when its provider block has for_each (1.7): the
+	// provider, the block's alias and the instance's key
+	// (kubernetes.cluster["east"]). No key means an ordinary provider block, which
+	// the listing does not name.
+	ProviderName  string  `json:"provider_name,omitempty"`
+	ProviderAlias string  `json:"provider_alias,omitempty"`
+	ProviderKey   *string `json:"provider_key,omitempty"`
 	// Values and SensitiveValues are set only when the call asked for include_values.
 	Values          map[string]any `json:"values,omitempty"`
 	SensitiveValues any            `json:"sensitive_values,omitempty"`
@@ -2415,6 +2516,9 @@ func renderStateList(msg *types.Message, s spinner.Spinner, ss service.SessionSt
 		}
 		if len(r.Identity) > 0 {
 			row += dot() + muted("identity")
+		}
+		if r.ProviderKey != nil {
+			row += dot() + muted(fmt.Sprintf("provider %s.%s[%q]", r.ProviderName[strings.LastIndex(r.ProviderName, "/")+1:], r.ProviderAlias, *r.ProviderKey))
 		}
 		detail = append(detail, row)
 		detail = append(detail, kvLinesMasked(r.Values, r.SensitiveValues, "  ", 12)...)
@@ -3167,7 +3271,17 @@ type initView struct {
 	// configuration's own name, and what the session title labels the work with.
 	// "default" for the unnamed configuration (defaultAlias).
 	ConfigAlias string `json:"config_alias"`
-	Path        string `json:"path"`
+	// Stack is the stack's name, when init gave the configuration one (1.7).
+	// config_alias defaults to it, so it usually leads the line already.
+	// IdentityTokens are the identity_token blocks the configuration's deployment
+	// files (*.tfdeploy.hcl) declare, each with the audience a trust policy names;
+	// open binds one to a root variable.
+	Stack          string `json:"stack,omitempty"`
+	IdentityTokens []struct {
+		Label    string   `json:"label"`
+		Audience []string `json:"audience,omitempty"`
+	} `json:"identity_tokens,omitempty"`
+	Path string `json:"path"`
 	// ConfigSource is the configuration taken by reference (1.6): the OCI
 	// package, its tag pinned to a digest. Such a configuration has no Path.
 	ConfigSource string `json:"config_source,omitempty"`
@@ -3189,6 +3303,9 @@ type initView struct {
 		Path string `json:"path"`
 		// Status is created, updated, unchanged or not_updated.
 		Status string `json:"status"`
+		// Warning is tofu init's for a lock file Terraform wrote (1.7): the
+		// entries init rewrote for the OpenTofu registry's providers.
+		Warning string `json:"warning,omitempty"`
 	} `json:"lock_file,omitempty"`
 	Variables []initVariableView `json:"variables,omitempty"`
 	Outputs   []initOutputView   `json:"outputs,omitempty"`
@@ -3223,6 +3340,11 @@ func renderInit(msg *types.Message, s spinner.Spinner, ss service.SessionStateRe
 		target = argString(msg, "source")
 	}
 	summary := targetBody(target)
+	// A stack's name, when the line did not lead with it: the alias is another
+	// name, or the unnamed "default" gave way to the path.
+	if c.Stack != "" && c.Stack != target {
+		summary = appendDot(summary, muted("stack ")+addr(c.Stack))
+	}
 	// Surface the configuration directory, or the package a configuration taken
 	// by reference came from — the workflow's durable identity — when the alias
 	// led the line.
@@ -3245,6 +3367,9 @@ func renderInit(msg *types.Message, s spinner.Spinner, ss service.SessionStateRe
 	if parts := initCountParts(len(c.Providers), len(c.Variables), len(c.Outputs)); parts != "" {
 		summary = appendDot(summary, muted(parts))
 	}
+	if n := len(c.IdentityTokens); n > 0 {
+		summary = appendDot(summary, muted(fmt.Sprintf("%d identity token(s)", n)))
+	}
 	if n := len(c.Imports); n > 0 {
 		summary = appendDot(summary, colored(fmt.Sprintf("%d to import", n), styles.Accent))
 	}
@@ -3253,6 +3378,16 @@ func renderInit(msg *types.Message, s spinner.Spinner, ss service.SessionStateRe
 	}
 
 	detail := initDetail(c.Providers, c.Variables, c.Outputs)
+	if len(c.IdentityTokens) > 0 {
+		detail = append(detail, section("identity tokens"))
+		for _, tok := range c.IdentityTokens {
+			row := "  " + bold(tok.Label, styles.Accent)
+			if len(tok.Audience) > 0 {
+				row += dot() + muted("audience "+strings.Join(tok.Audience, ", "))
+			}
+			detail = append(detail, row)
+		}
+	}
 	if len(c.Imports) > 0 {
 		detail = append(detail, section("imports"))
 		for _, im := range c.Imports {
@@ -3272,6 +3407,9 @@ func renderInit(msg *types.Message, s spinner.Spinner, ss service.SessionStateRe
 	}
 	if len(notes) > 0 {
 		detail = append(detail, muted(strings.Join(notes, " · ")))
+	}
+	if lf := c.LockFile; lf != nil && lf.Warning != "" {
+		detail = append(detail, warningLines([]string{lf.Warning})...)
 	}
 	return lineWithDetail(msg, s, ss, summary, detail, width)
 }

@@ -1,0 +1,31 @@
+{
+  "convergence_id": "p-4b33863c",
+  "workspace_alias": "default",
+  "lineage": "f273cb1e-0eb0-177d-d253-b4476d318dee",
+  "stack": "network",
+  "workspace_id": "network.default",
+  "console_url": "http://127.0.0.1:8879/w/network.default",
+  "kind": "up",
+  "outcome": "converged",
+  "rounds": [
+    {
+      "round": 1,
+      "round_id": "p-4b33863c",
+      "status": "applied",
+      "approval": "asked",
+      "planned": 2,
+      "deferred": 0,
+      "applied": 2,
+      "diagnostics": [
+        "identity_token.aws is minted for the plan as subject project:platform:stack:network:deployment:default:operation:plan"
+      ]
+    }
+  ],
+  "outputs": {
+    "finalized": [
+      "names"
+    ]
+  },
+  "note": "Done: nothing is left deferred. Read outputs with output, and state with state_list or show. The Turf console shows this run at http://127.0.0.1:8879/w/network.default: give the user that link.",
+  "ended": true
+}
