@@ -138,6 +138,7 @@ Set these in the environment the server starts in: the server entry's `env`.
 |----------|--------------|
 | `TURF_HOME` | Where the local engine keeps its data. Default `~/.turf`. Keep the path short. |
 | `TURF_RESTATE_URL` | Points the server at an engine running elsewhere, instead of a local one. |
+| `TURF_RESTATE_AUTH_TOKEN` | The bearer token for an authenticating proxy in front of that engine. Sent only to the engine `TURF_RESTATE_URL` names. |
 | `TURF_TIER` | Which tools the server offers: `read`, `plan`, `apply` or `full`. Default `full`. |
 | `TURF_PROVIDER_ENV` | The variables the server sends to providers, by name: a comma-separated list of `NAME`, `NAME=VALUE` or `PREFIX_*`. Nothing is sent unless named. |
 
