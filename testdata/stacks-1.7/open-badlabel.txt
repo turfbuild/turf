@@ -1,0 +1,1 @@
+identity_tokens binds variable "aws_identity_token" to identity token "gcp", which configuration /work/network does not declare (declared: aws)

@@ -82,3 +82,102 @@ func TestUpDestroyInstructionsReachArgs(t *testing.T) {
 		}
 	}
 }
+
+// --stack names the configuration's stack on up and destroy, with TURF_STACK as
+// its default. The name is checked against a stack name's alphabet, and a bad one
+// is refused naming where it came from.
+func TestStackFlag(t *testing.T) {
+	for _, ctor := range []struct {
+		name string
+		cmd  func() *cobra.Command
+	}{
+		{"up", newUpCmd},
+		{"destroy", newDestroyCmd},
+	} {
+		for _, tc := range []struct {
+			name    string
+			env     string
+			argv    []string
+			want    string
+			wantErr string
+		}{
+			{name: "neither", want: ""},
+			{name: "the flag", argv: []string{"--stack", "network"}, want: "network"},
+			{name: "every allowed character", argv: []string{"--stack", "Net_work-2"}, want: "Net_work-2"},
+			{name: "the variable", env: "network", want: "network"},
+			{name: "the flag wins over the variable", env: "network", argv: []string{"--stack", "edge"}, want: "edge"},
+			{name: "an empty flag means no stack", env: "network", argv: []string{"--stack", ""}, want: ""},
+			{name: "a bad flag", argv: []string{"--stack", "my stack"}, wantErr: `--stack "my stack" is not a stack name`},
+			{name: "a dot", argv: []string{"--stack", "network.prod"}, wantErr: `--stack "network.prod" is not a stack name`},
+			{name: "a bad variable", env: "my/stack", wantErr: `TURF_STACK "my/stack" is not a stack name`},
+			{name: "a bad variable under a good flag is not read", env: "my/stack", argv: []string{"--stack", "network"}, want: "network"},
+		} {
+			t.Run(ctor.name+"/"+tc.name, func(t *testing.T) {
+				t.Setenv("TURF_STACK", tc.env)
+				cmd := ctor.cmd()
+				if err := cmd.ParseFlags(tc.argv); err != nil {
+					t.Fatalf("parse %v: %v", tc.argv, err)
+				}
+				got, err := stackName(cmd)
+				if tc.wantErr != "" {
+					if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+						t.Fatalf("stackName = %q, %v; want an error containing %q", got, err, tc.wantErr)
+					}
+					return
+				}
+				if err != nil || got != tc.want {
+					t.Errorf("stackName = %q, %v; want %q", got, err, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// A bad stack name stops the run at once: the command returns the refusal
+// without starting a worktree, a model or the server (none is configured here, so
+// a run that got further would fail with another error).
+func TestBadStackNameStopsTheRun(t *testing.T) {
+	for _, ctor := range []struct {
+		name string
+		cmd  func() *cobra.Command
+	}{
+		{"up", newUpCmd},
+		{"destroy", newDestroyCmd},
+	} {
+		t.Run(ctor.name+"/flag", func(t *testing.T) {
+			t.Setenv("TURF_STACK", "")
+			cmd := ctor.cmd()
+			cmd.SilenceUsage, cmd.SilenceErrors = true, true
+			cmd.SetArgs([]string{"--stack", "my stack", "--yes"})
+			if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), `--stack "my stack" is not a stack name`) {
+				t.Fatalf("%s --stack 'my stack' = %v, want the refusal", ctor.name, err)
+			}
+		})
+		t.Run(ctor.name+"/variable", func(t *testing.T) {
+			t.Setenv("TURF_STACK", "my stack")
+			cmd := ctor.cmd()
+			cmd.SilenceUsage, cmd.SilenceErrors = true, true
+			cmd.SetArgs(nil)
+			if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), `TURF_STACK "my stack" is not a stack name`) {
+				t.Fatalf("TURF_STACK='my stack' %s = %v, want the refusal", ctor.name, err)
+			}
+		})
+	}
+}
+
+// chat and exec take a stack's name in words: they have no --stack, so
+// TURF_STACK is read by neither.
+func TestStackFlagIsUpAndDestroyOnly(t *testing.T) {
+	t.Setenv("TURF_STACK", "network")
+	for name, cmd := range map[string]*cobra.Command{"chat": newChatCmd(), "exec": newExecCmd(), "root": newRootCmd()} {
+		if cmd.Flags().Lookup("stack") != nil || cmd.PersistentFlags().Lookup("stack") != nil {
+			t.Errorf("%s has a --stack flag", name)
+		}
+	}
+	for name, cmd := range map[string]*cobra.Command{"up": newUpCmd(), "destroy": newDestroyCmd()} {
+		f := cmd.Flags().Lookup("stack")
+		if f == nil || f.DefValue != "network" || !strings.Contains(f.Usage, "TURF_STACK") {
+			t.Errorf("%s --stack = %+v, want a flag that defaults from TURF_STACK and says so", name, f)
+		}
+	}
+}

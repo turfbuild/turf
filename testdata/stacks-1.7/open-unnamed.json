@@ -1,0 +1,26 @@
+{
+  "workspace_alias": "default",
+  "config_alias": "default",
+  "config_path": "/work/network",
+  "workspace_name": "default",
+  "backend_type": "local",
+  "state_path": "/work/network/terraform.tfstate",
+  "lineage": "f273cb1e-0eb0-177d-d253-b4476d318dee",
+  "identity": {
+    "bindings": [
+      {
+        "variable": "aws_identity_token",
+        "token": "aws",
+        "audience": [
+          "sts.amazonaws.com"
+        ]
+      }
+    ],
+    "issuer": "https://issuer.example.com/turf",
+    "plan_subject": "project:platform:stack:f273cb1e-0eb0-177d-d253-b4476d318dee:deployment:default:operation:plan",
+    "apply_subject": "project:platform:stack:f273cb1e-0eb0-177d-d253-b4476d318dee:deployment:default:operation:apply"
+  },
+  "console_url": "http://127.0.0.1:8879/w/f273cb1e-0eb0-177d-d253-b4476d318dee",
+  "serial": 3,
+  "resource_count": 2
+}

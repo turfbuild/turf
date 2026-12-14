@@ -77,7 +77,8 @@ exit, so a rollout waiting for your approval is still there next time.
 turf-mcp-server engine status   # where it runs, how it was started, its console, its logs
 turf-mcp-server engine stop     # stop it
 turf-mcp-server engine console  # sign this browser in to the console, once
-                                # (turf console does the same); a workspace is /w/<lineage>
+                                # (turf console does the same); a workspace is /w/<lineage>,
+                                # or /w/<stack>.<workspace> for a named stack
 brew services start turf        # optional: start it at login instead
 ```
 

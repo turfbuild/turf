@@ -1,0 +1,44 @@
+{
+  "tofu_version": "1.13.10",
+  "workspace_alias": "default",
+  "lineage": "f273cb1e-0eb0-177d-d253-b4476d318dee",
+  "serial": 3,
+  "resources": [
+    {
+      "address": "random_pet.name[\"east\"]",
+      "mode": "managed",
+      "type": "random_pet",
+      "name": "name",
+      "provider_name": "registry.opentofu.org/hashicorp/random",
+      "provider_alias": "region",
+      "provider_key": "east",
+      "schema_version": 0
+    },
+    {
+      "address": "random_pet.name[\"west\"]",
+      "mode": "managed",
+      "type": "random_pet",
+      "name": "name",
+      "provider_name": "registry.opentofu.org/hashicorp/random",
+      "provider_alias": "region",
+      "provider_key": "west",
+      "schema_version": 0
+    }
+  ],
+  "outputs": {
+    "names": {
+      "sensitive": false,
+      "type": [
+        "object",
+        {
+          "east": "string",
+          "west": "string"
+        }
+      ],
+      "value": {
+        "east": "correct-whale",
+        "west": "fleet-honeybee"
+      }
+    }
+  }
+}

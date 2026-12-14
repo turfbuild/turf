@@ -18,10 +18,18 @@ func newUpCmd() *cobra.Command {
 		Short: "Deploy infrastructure from HCL configuration",
 		Long: "Deploy or reconcile infrastructure by running an AI agent that plans and applies changes from HCL configuration files in the current directory. Use -C/--chdir to target another directory.\n\n" +
 			"Optionally pass freeform instructions to steer the plan (e.g. `turf up replace aws_s3_bucket.assets`, or `turf up -- -var-file=env/staging.tfvars` when the text starts with a dash). Instructions are honored within the normal plan/approve flow and never bypass approval.\n\n" +
-			"Without a terminal (a pipe, CI) nobody can answer the agent's approval questions, so a plan that needs your yes is declined and left waiting; pass --yes to approve every plan of the run.",
+			"Without a terminal (a pipe, CI) nobody can answer the agent's approval questions, so a plan that needs your yes is declined and left waiting; pass --yes to approve every plan of the run.\n\n" +
+			"For a configuration with a stack name, pass --stack <name> (or set TURF_STACK) on every run. Each run starts a new server, which does not remember the name, and a run without it opens the same state as another, unnamed workspace. --yes approves plans; it does not supply a name.",
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
+
+			// Checked first: a bad name stops the run before a worktree, the model
+			// or the server is started.
+			stack, err := stackName(cmd)
+			if err != nil {
+				return err
+			}
 
 			interactive := isatty.IsTerminal(os.Stdout.Fd())
 
@@ -68,10 +76,11 @@ func newUpCmd() *cobra.Command {
 
 			// Render the server's authored /up runbook as the first message —
 			// the same content the TUI's /up slash command produces — with any
-			// positional args joined into the optional instructions argument, and
-			// --yes stays on this side: it answers the agent's user_prompt yes
-			// (userPromptToolset); the server has no approval argument.
-			prompt, err := renderServerPrompt(ctx, rt, "up", absPath, strings.Join(args, " "))
+			// positional args joined into the optional instructions argument (led by
+			// the stack's name under --stack), and --yes stays on this side: it
+			// answers the agent's user_prompt yes (userPromptToolset); the server has
+			// no approval argument.
+			prompt, err := renderServerPrompt(ctx, rt, "up", absPath, stackInstructions(stack, strings.Join(args, " ")))
 			if err != nil {
 				return err
 			}
@@ -93,6 +102,7 @@ func newUpCmd() *cobra.Command {
 
 	cmd.Flags().BoolVar(&autoApprove, "yes", false, "Auto-approve changes without confirmation")
 	cmd.Flags().BoolVar(&autoApprove, "auto-approve", false, "Auto-approve changes without confirmation")
+	addStackFlag(cmd)
 
 	return cmd
 }

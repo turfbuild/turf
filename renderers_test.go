@@ -38,6 +38,11 @@ func renderFor(name, content string, ss service.SessionStateReader) string {
 }
 
 func renderWithArgs(name, content, argsJSON string, ss service.SessionStateReader, height int) string {
+	return renderAtWidth(name, content, argsJSON, ss, 120, height)
+}
+
+// renderAtWidth is renderWithArgs in a terminal width columns wide.
+func renderAtWidth(name, content, argsJSON string, ss service.SessionStateReader, width, height int) string {
 	msg := &types.Message{
 		Content:        content,
 		ToolStatus:     types.ToolStatusCompleted,
@@ -45,7 +50,7 @@ func renderWithArgs(name, content, argsJSON string, ss service.SessionStateReade
 		ToolDefinition: tools.Tool{Name: name},
 	}
 	b := turfToolRenderers()[name](animation.NewRuntime(), msg, ss)
-	b.SetSize(120, height)
+	b.SetSize(width, height)
 	return b.View()
 }
 
@@ -2045,5 +2050,286 @@ func TestInit_BySource(t *testing.T) {
 	}
 	if got := errorTarget(msg); got != "oci://ghcr.io/acme/pkg?tag=1" {
 		t.Errorf("init by source, target %q", got)
+	}
+}
+
+// Named stacks and identity tokens (1.7). The fixtures in testdata/stacks-1.7 are
+// the results a server built for 1.7 (v1.6.0-16-g3749f6d703) returned over stdio,
+// against a real engine started as an issuer, for a configuration that declares
+// identity_token "aws" and a provider block with for_each: init with and without
+// a stack, open before the engine ran and after, status, one up through its plan
+// and apply, and state_list. open-unnamed and up-unnamed-start are the same state
+// opened by a second server run that left the stack's name out: another workspace,
+// with another token subject. Paths are shortened to /work/network and each
+// provider's hash list is cut to two entries; nothing else is edited.
+func stackFixture(t *testing.T, name string) string {
+	t.Helper()
+	return strings.TrimSpace(readTestdata(t, filepath.Join("stacks-1.7", name)))
+}
+
+func TestInit_StackAndIdentityTokens(t *testing.T) {
+	// config_alias defaults to the stack's name, so the name leads and is not
+	// said twice.
+	named := plainNorm(renderFor("turf_init", stackFixture(t, "init-stack.json"), hiddenState{}))
+	if want := "Init Configuration network · /work/network · backend local (default) · 1 provider(s) · 2 variable(s) · 1 output(s) · 1 identity token(s)"; !strings.Contains(plainFlat(named), want) {
+		t.Errorf("init, named stack:\n got %q\nwant %q", plainFlat(named), want)
+	}
+	if strings.Contains(named, "stack network") {
+		t.Errorf("the stack's name leads the line already: %q", named)
+	}
+
+	// An alias of another name leads, and the stack follows it.
+	aliased := plainFlat(renderFor("turf_init", stackFixture(t, "init-stack-alias.json"), hiddenState{}))
+	if want := "Init Configuration web · stack network · /work/network · backend local (default)"; !strings.Contains(aliased, want) {
+		t.Errorf("init, alias and stack:\n got %q\nwant %q", aliased, want)
+	}
+
+	shown := plainNorm(renderFor("turf_init", stackFixture(t, "init-stack.json"), service.StaticSessionState{}))
+	for _, want := range []string{"identity tokens:", "aws · audience sts.amazonaws.com", "aws_identity_token string required ephemeral"} {
+		if !strings.Contains(shown, want) {
+			t.Errorf("init expansion missing %q:\n%s", want, shown)
+		}
+	}
+
+	// No stack: the path leads as before, and the tokens are still counted. A
+	// lock file Terraform wrote brings tofu init's warning, expanded only.
+	unnamed := plainFlat(renderFor("turf_init", stackFixture(t, "init-unnamed.json"), hiddenState{}))
+	if want := "Init Configuration /work/network · backend local (default) · 1 provider(s) · 2 variable(s) · 1 output(s) · 1 identity token(s)"; !strings.Contains(unnamed, want) {
+		t.Errorf("init, no stack:\n got %q\nwant %q", unnamed, want)
+	}
+	if strings.Contains(unnamed, "stack") || strings.Contains(unnamed, "Dependency lock file") {
+		t.Errorf("init, no stack, draws a stack or the lock file warning on the compact line: %q", unnamed)
+	}
+	shown = plainFlat(renderFor("turf_init", stackFixture(t, "init-unnamed.json"), service.StaticSessionState{}))
+	for _, want := range []string{
+		"lock file updated",
+		"⚠ Dependency lock file entries automatically updated: registry.terraform.io/hashicorp/random => registry.opentofu.org/hashicorp/random (3.6.0).",
+		"not byte-for-byte identical to the Terraform registry's",
+	} {
+		if !strings.Contains(shown, want) {
+			t.Errorf("init expansion missing %q:\n%s", want, shown)
+		}
+	}
+}
+
+// plainFlat is plainNorm with wrapped lines joined, for asserting on a line that
+// is longer than the test's terminal.
+func plainFlat(s string) string {
+	return strings.Join(strings.Fields(plainNorm(s)), " ")
+}
+
+// A stack name the server refuses leads the error line: the request's stack is
+// init's first target argument.
+func TestInit_RefusedStackNameLeadsTheError(t *testing.T) {
+	out := plainFlat(renderErrArgs("turf_init", stackFixture(t, "init-badname.txt"), `{"path":"/work/network","stack":"my stack"}`, hiddenState{}))
+	if want := `Init Configuration my stack · stack name "my stack" may only contain [a-zA-Z0-9_-]`; !strings.Contains(out, want) {
+		t.Errorf("init, refused stack name:\n got %q\nwant %q", out, want)
+	}
+	// With no stack asked for, the path leads as it did.
+	out = plainFlat(renderErrArgs("turf_init", "no such directory", `{"path":"/work/network"}`, hiddenState{}))
+	if !strings.Contains(out, "Init Configuration /work/network · no such directory") {
+		t.Errorf("init error, no stack: %q", out)
+	}
+}
+
+func TestWorkspaceOpen_NamedStack(t *testing.T) {
+	after := stackFixture(t, "open-after.json")
+	compact := plainNorm(renderFor("turf_open", after, hiddenState{}))
+	if want := "Open Workspace network.default · local · /work/network · 2 resource(s)"; !strings.Contains(compact, want) {
+		t.Errorf("open, named stack:\n got %q\nwant %q", compact, want)
+	}
+	if strings.Contains(compact, "issuer") {
+		t.Errorf("the identity block is the expansion's: %q", compact)
+	}
+	shown := plainNorm(renderFor("turf_open", after, service.StaticSessionState{}))
+	for _, want := range []string{
+		"identity:",
+		"aws_identity_token ← aws · audience sts.amazonaws.com",
+		"issuer https://issuer.example.com/turf",
+		"plan subject project:platform:stack:network:deployment:default:operation:plan",
+		"apply subject project:platform:stack:network:deployment:default:operation:apply",
+		"http://127.0.0.1:8879/w/network.default",
+	} {
+		if !strings.Contains(shown, want) {
+			t.Errorf("open expansion missing %q:\n%s", want, shown)
+		}
+	}
+
+	// Before the engine runs there is no issuer and no subject: the bindings, and
+	// the server's note saying why.
+	before := plainNorm(renderFor("turf_open", stackFixture(t, "open-before.json"), service.StaticSessionState{}))
+	for _, want := range []string{
+		"Open Workspace network.default · local · /work/network · 0 resource(s)",
+		"aws_identity_token ← aws · audience sts.amazonaws.com",
+		"the engine is not running, so its issuer and the tokens' subject are not known yet: status shows them once it is",
+	} {
+		if !strings.Contains(before, want) {
+			t.Errorf("open before the engine runs, missing %q:\n%s", want, before)
+		}
+	}
+	if strings.Contains(before, "issuer https") || strings.Contains(before, "plan subject") {
+		t.Errorf("open before the engine runs draws an issuer or a subject:\n%s", before)
+	}
+
+	// An alias the caller chose leads, and the id follows it.
+	aliased := strings.Replace(after, `"workspace_alias": "default"`, `"workspace_alias": "prod"`, 1)
+	if out := plainNorm(renderFor("turf_open", aliased, hiddenState{})); !strings.Contains(out, "Open Workspace prod · network.default · local · /work/network") {
+		t.Errorf("open, alias and named stack: %q", out)
+	}
+
+	// The same state opened with the name left out is another workspace: "default",
+	// known by its lineage, which is what its subjects name.
+	unnamed := plainNorm(renderFor("turf_open", stackFixture(t, "open-unnamed.json"), service.StaticSessionState{}))
+	for _, want := range []string{
+		"Open Workspace default · local · /work/network · 2 resource(s)",
+		"plan subject project:platform:stack:f273cb1e-0eb0-177d-d253-b4476d318dee:deployment:default:operation:plan",
+	} {
+		if !strings.Contains(unnamed, want) {
+			t.Errorf("open, no stack, missing %q:\n%s", want, unnamed)
+		}
+	}
+}
+
+func TestWorkspaceShow_NamedStack(t *testing.T) {
+	status := stackFixture(t, "status.json")
+	compact := plainNorm(renderFor("turf_status", status, hiddenState{}))
+	if !strings.Contains(compact, "Workspace Status network.default · /work/network") {
+		t.Errorf("status, named stack: %q", compact)
+	}
+	shown := plainNorm(renderFor("turf_status", status, service.StaticSessionState{}))
+	for _, want := range []string{
+		"network.default · local · /work/network · opened 2026-12-13T22:37:01Z",
+		"identity:",
+		"aws_identity_token ← aws · audience sts.amazonaws.com",
+		"issuer https://issuer.example.com/turf",
+		"plan subject project:platform:stack:network:deployment:default:operation:plan",
+		"apply subject project:platform:stack:network:deployment:default:operation:apply",
+	} {
+		if !strings.Contains(shown, want) {
+			t.Errorf("status expansion missing %q:\n%s", want, shown)
+		}
+	}
+	aliased := strings.Replace(status, `"workspace_alias": "default"`, `"workspace_alias": "prod"`, 1)
+	if out := plainNorm(renderFor("turf_status", aliased, service.StaticSessionState{})); !strings.Contains(out, "prod · network.default · local · /work/network") {
+		t.Errorf("status, alias and named stack:\n%s", out)
+	}
+}
+
+// The issuer and the subjects are copied into a cloud's trust policy, so they
+// must reach the screen whole however narrow the terminal is. line() wraps to the
+// width and does not truncate, so a long subject may continue on the next line
+// (a reader can join it again), but none of it is dropped and no ellipsis stands
+// in for it. 60 columns is narrower than the subject of an unnamed stack, which
+// names a lineage and is the longest there is.
+func TestIdentity_WholeAtNarrowWidth(t *testing.T) {
+	noSpace := func(s string) string { return strings.Join(strings.Fields(ansiRE.ReplaceAllString(s, "")), "") }
+	for _, tc := range []struct {
+		tool, fixture string
+		want          []string
+	}{
+		{"turf_open", "open-after.json", []string{
+			"https://issuer.example.com/turf",
+			"project:platform:stack:network:deployment:default:operation:plan",
+			"project:platform:stack:network:deployment:default:operation:apply",
+		}},
+		{"turf_open", "open-unnamed.json", []string{
+			"https://issuer.example.com/turf",
+			"project:platform:stack:f273cb1e-0eb0-177d-d253-b4476d318dee:deployment:default:operation:plan",
+			"project:platform:stack:f273cb1e-0eb0-177d-d253-b4476d318dee:deployment:default:operation:apply",
+		}},
+		{"turf_status", "status.json", []string{
+			"https://issuer.example.com/turf",
+			"project:platform:stack:network:deployment:default:operation:plan",
+			"project:platform:stack:network:deployment:default:operation:apply",
+		}},
+	} {
+		out := renderAtWidth(tc.tool, stackFixture(t, tc.fixture), "", service.StaticSessionState{}, 60, 10)
+		for _, ln := range strings.Split(ansiRE.ReplaceAllString(out, ""), "\n") {
+			if n := len([]rune(strings.TrimRight(ln, " "))); n > 60 {
+				t.Errorf("%s %s: a line is %d columns wide, so the 60-column render is not what is tested: %q", tc.tool, tc.fixture, n, ln)
+			}
+		}
+		if strings.Contains(out, "…") {
+			t.Errorf("%s %s at 60 columns cuts a value:\n%s", tc.tool, tc.fixture, out)
+		}
+		flat := noSpace(out)
+		for _, want := range tc.want {
+			if !strings.Contains(flat, want) {
+				t.Errorf("%s %s at 60 columns: %q is not whole:\n%s", tc.tool, tc.fixture, want, out)
+			}
+		}
+	}
+}
+
+// A named stack's workspace leads the convergence line by its id where the
+// unnamed alias "default" would show nothing; an alias the caller chose still
+// leads alone.
+func TestConvergence_NamedStackLeadsWithItsID(t *testing.T) {
+	for _, tc := range []struct {
+		tool, fixture, want string
+	}{
+		{"turf_up", "up-start.json", "Up network.default · p-4b33863c · round 1 · awaiting plan"},
+		{"turf_plan", "up-1.json", "Plan network.default · p-4b33863c · deploy · round 1 · +2 · 1 output change(s) · awaiting approval"},
+		{"turf_apply", "up-2.json", "Apply network.default · p-4b33863c · deploy · converged · 2 applied"},
+	} {
+		if out := plainNorm(renderFor(tc.tool, stackFixture(t, tc.fixture), hiddenState{})); !strings.Contains(out, tc.want) {
+			t.Errorf("%s %s:\n got %q\nwant %q", tc.tool, tc.fixture, out, tc.want)
+		}
+	}
+	aliased := strings.Replace(stackFixture(t, "up-start.json"), `"workspace_alias": "default"`, `"workspace_alias": "prod"`, 1)
+	if out := plainNorm(renderFor("turf_up", aliased, hiddenState{})); !strings.Contains(out, "Up prod · p-4b33863c · round 1") {
+		t.Errorf("up, alias and named stack: %q", out)
+	}
+	// The expansion is as it was: the plan's own diagnostics already say what was
+	// minted.
+	shown := plainFlat(renderFor("turf_plan", stackFixture(t, "up-1.json"), service.StaticSessionState{}))
+	if !strings.Contains(shown, "identity_token.aws is minted for the plan as subject project:platform:stack:network:deployment:default:operation:plan") {
+		t.Errorf("plan expansion:\n%s", shown)
+	}
+}
+
+// A workspace of no stack draws as it did before 1.7: the convergence line names
+// no workspace for the alias "default", and open and status say "default". The
+// whole line is compared, so nothing is added either.
+func TestUnnamedWorkspacesDrawAsBefore(t *testing.T) {
+	line := func(out string) string {
+		return strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(plainFlat(out)), "✓✗ "))
+	}
+	for _, tc := range []struct {
+		tool, content, want string
+	}{
+		{"turf_up", stackFixture(t, "up-unnamed-start.json"), "Up p-468b0e0b · round 1 · awaiting plan"},
+		{"turf_open", stackFixture(t, "open-unnamed.json"), "Open Workspace default · local · /work/network · 2 resource(s)"},
+		{"turf_up", upAwaitingPlan, "Up p-9bc1215f · round 1 · awaiting plan"},
+		{"turf_open", openUnfollowed, "Open Workspace default · local · /work/core · 0 resource(s) · holds p-9bc1215f · deploy · awaiting plan · round 1"},
+		{"turf_status", statusHolding, "Workspace Status default · /work/core · holds p-9bc1215f · deploy · awaiting plan · round 1"},
+		{"turf_init", initCore, "Init Configuration /work/v1-run/core · backend local (default) · 2 provider(s) · 1 variable(s) · 3 output(s)"},
+	} {
+		if got := line(renderFor(tc.tool, tc.content, hiddenState{})); got != tc.want {
+			t.Errorf("%s:\n got %q\nwant %q", tc.tool, got, tc.want)
+		}
+	}
+}
+
+// A resource bound to one instance of a provider block with for_each names the
+// instance: the provider, the block's alias and the instance's key.
+func TestStateList_ProviderKey(t *testing.T) {
+	content := stackFixture(t, "state-list.json")
+	shown := plainNorm(renderFor("turf_state_list", content, service.StaticSessionState{}))
+	for _, want := range []string{
+		`random_pet.name["east"] · provider random.region["east"]`,
+		`random_pet.name["west"] · provider random.region["west"]`,
+	} {
+		if !strings.Contains(shown, want) {
+			t.Errorf("state_list expansion missing %q:\n%s", want, shown)
+		}
+	}
+	if compact := plainNorm(renderFor("turf_state_list", content, hiddenState{})); !strings.Contains(compact, "List State 2 resource(s) · 1 output(s) · serial 3") || strings.Contains(compact, "provider") {
+		t.Errorf("state_list compact: %q", compact)
+	}
+	// A resource of an ordinary provider block, aliased or not, names none.
+	plainRow := plainNorm(renderFor("turf_state_list", `{"resources":[{"address":"aws_instance.web","mode":"managed","type":"aws_instance","provider_alias":"west"}]}`, service.StaticSessionState{}))
+	if strings.Contains(plainRow, "provider") {
+		t.Errorf("state_list names a provider for a resource with no provider_key:\n%s", plainRow)
 	}
 }

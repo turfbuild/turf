@@ -252,11 +252,51 @@ deploying with guardrails (`/guide day 2`, `/guide guardrails`, …).
 | `--lean`             | `TURF_LEAN`             | `false`                     | Run `chat` in the lean TUI (`up`/`destroy` on a terminal always use it)                                      |
 | `--accept-eula`      | `TURF_ACCEPT_EULA`      | `false`                     | Accept the [license terms](./docs/license-acceptance.md) for this run and pass it to the server; the env var accepts only `yes` |
 
-Per command, `up`/`destroy`/`exec` also take `--yes` (alias `--auto-approve`), and `turf`/`chat`/`exec` take `--session <id|-N>` and `--continue`/`-c`.
+Per command, `up`/`destroy`/`exec` also take `--yes` (alias `--auto-approve`), and `turf`/`chat`/`exec` take `--session <id|-N>` and `--continue`/`-c`. `up` and `destroy` take `--stack <name>` (env `TURF_STACK`), described below.
 
 The three `--log-*` flags are pass-throughs to the `turf-mcp-server` subprocess. When unset, the `TF_LOG_*` env vars (matching OpenTofu's convention) reach the server through environment inheritance. Provider plugins run in the engine and do not inherit them.
 
 `TURF_PROVIDER_ENV` reaches the server the same way, so the CLI needs no entry: `TURF_PROVIDER_ENV=AWS_PROFILE turf up` (or an `export` in your shell profile) sends the shell's `AWS_PROFILE` to the providers of that run.
+
+To use an engine that runs elsewhere, set `TURF_RESTATE_URL` to its restate-server ingress. When
+an authenticating proxy fronts that ingress, put its bearer token in `TURF_RESTATE_AUTH_TOKEN`
+(or name a file holding it in `TURF_RESTATE_AUTH_TOKEN_FILE`). The token is sent only to the engine
+`TURF_RESTATE_URL` names.
+
+### Stacks and identity tokens
+
+A configuration can have a **stack name**. The engine then knows its workspaces as
+`network.production` and `network.staging`, whatever happens to their state. Give the name on every
+run:
+
+```sh
+turf up --stack network
+turf destroy --stack network
+export TURF_STACK=network      # or once for the shell
+```
+
+Each run starts a new server, which does not remember the name. A run that leaves it out opens the
+same state as another, unnamed workspace. In `turf chat` and `turf exec`, say it in words: "call the
+stack network".
+
+With an **identity token**, a provider signs in to a cloud with no stored credential. Declare the
+token in a deployment file beside the configuration, and an `ephemeral` variable for a provider
+block to read:
+
+```hcl
+# identity.tfdeploy.hcl
+identity_token "aws" {
+  audience = ["sts.amazonaws.com"]
+}
+```
+
+The agent binds the token to the variable when it opens the workspace. Expand that line (Ctrl+O) to
+see the issuer, the audience, and the subject of a plan's token and an apply's: what the cloud's
+trust policy names. The engine has to be running as an issuer (`TURF_ENGINE_ISSUER_URL` and
+`TURF_ENGINE_ISSUER_KEY`), and the cloud has to trust it.
+
+`--yes` approves plans and supplies no values. If the agent needs a stack's name and the run was not
+given one, it goes on without it or stops and says what to pass.
 
 ### Credentials
 

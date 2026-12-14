@@ -1,0 +1,57 @@
+{
+  "config_alias": "default",
+  "identity_tokens": [
+    {
+      "label": "aws",
+      "audience": [
+        "sts.amazonaws.com"
+      ]
+    }
+  ],
+  "path": "/work/network",
+  "backend": {
+    "type": "local",
+    "defaulted": true
+  },
+  "workspace": "default",
+  "data_dir": "/work/network/.terraform",
+  "providers": [
+    {
+      "provider": "registry.opentofu.org/hashicorp/random",
+      "version": "3.6.0",
+      "constraints": "~> 3.6",
+      "hashes": [
+        "h1:/xwPFz7kMERBIEk8i6UJt2fTvgzMFbwKlcyCvRJO8Ok=",
+        "zh:486a1c921eab5c51a480f2eb0ad85173f207c9b7bb215f3893e58bc38d3b7c75"
+      ],
+      "package_dir": "/cache/turf/plugins/registry.opentofu.org/hashicorp/random/3.6.0/darwin_amd64"
+    }
+  ],
+  "lock_file": {
+    "path": "/work/network/.terraform.lock.hcl",
+    "status": "updated",
+    "warning": "Dependency lock file entries automatically updated: registry.terraform.io/hashicorp/random => registry.opentofu.org/hashicorp/random (3.6.0). The version selections were kept, but the hashes were replaced: the OpenTofu registry's provider packages are not byte-for-byte identical to the Terraform registry's"
+  },
+  "variables": [
+    {
+      "name": "aws_identity_token",
+      "type": "string",
+      "ephemeral": true,
+      "required": true
+    },
+    {
+      "name": "regions",
+      "type": "set of string",
+      "default": [
+        "east",
+        "west"
+      ],
+      "required": false
+    }
+  ],
+  "outputs": [
+    {
+      "name": "names"
+    }
+  ]
+}

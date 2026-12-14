@@ -1,0 +1,42 @@
+{
+  "convergence_id": "p-4b33863c",
+  "workspace_alias": "default",
+  "lineage": "f273cb1e-0eb0-177d-d253-b4476d318dee",
+  "stack": "network",
+  "workspace_id": "network.default",
+  "console_url": "http://127.0.0.1:8879/w/network.default?round=p-4b33863c",
+  "kind": "up",
+  "outcome": "awaiting_approval",
+  "round": 1,
+  "plan": {
+    "uri": "turf://workspaces/default/convergences/p-4b33863c/rounds/1/plan",
+    "digest": "sha256:af99913cecb2ae253b4cbd8144e9aaa1f8b7d5e5f3dbd0e86274fb8496d8a3a5",
+    "add": 2,
+    "change": 0,
+    "destroy": 0,
+    "outputs": 1
+  },
+  "expires_at": "2026-12-14T22:37:23Z",
+  "rounds": [
+    {
+      "round": 1,
+      "round_id": "p-4b33863c",
+      "status": "awaiting_approval",
+      "approval": "asked",
+      "planned": 2,
+      "deferred": 0,
+      "applied": 0,
+      "diagnostics": [
+        "identity_token.aws is minted for the plan as subject project:platform:stack:network:deployment:default:operation:plan"
+      ]
+    }
+  ],
+  "note": "Review the plan with show (plan.uri: the OpenTofu json-format plan, as `tofu show -json` prints it, redacted); hand it to a policy tool if you have one. To approve and apply it, call apply with convergence_id and plan.digest. To decline it, call apply with convergence_id and decline (and a reason): the convergence ends declined. To change course, edit the configuration and call up again, which supersedes this convergence; cancel ends it now. The Turf console shows round 1 at http://127.0.0.1:8879/w/network.default?round=p-4b33863c: give the user that link.",
+  "ended": false,
+  "next": {
+    "tool": "apply",
+    "args": {
+      "convergence_id": "p-4b33863c"
+    }
+  }
+}
