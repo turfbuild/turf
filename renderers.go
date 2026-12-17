@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"image/color"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -1029,8 +1030,12 @@ type roundView struct {
 	ActionsOmitted int                 `json:"actions_omitted,omitempty"`
 	Diagnostics    []string            `json:"diagnostics,omitempty"`
 	Warnings       []string            `json:"warnings,omitempty"`
-	CheckFailures  []string            `json:"check_failures,omitempty"`
-	CancelCause    string              `json:"cancel_cause,omitempty"`
+	// CheckFailures are the rules that failed the run. Checks is what every check
+	// said, a false check block included, which fails nothing: the plan's reading
+	// until the round applies, then the round's.
+	CheckFailures []string    `json:"check_failures,omitempty"`
+	Checks        *checksView `json:"checks,omitempty"`
+	CancelCause   string      `json:"cancel_cause,omitempty"`
 	// DeclineReason is why the round's plan was declined at its approval point, in
 	// the words of whoever declined it (the convergence ends declined).
 	DeclineReason string `json:"decline_reason,omitempty"`
@@ -1038,6 +1043,26 @@ type roundView struct {
 	// is why its approved plan was never applied (the convergence ends stale).
 	StaleReason string `json:"stale_reason,omitempty"`
 	Error       string `json:"error,omitempty"`
+}
+
+// checksView is a round's check results: the counts, and the objects that did not
+// pass. Omitted counts the failed and unreadable ones past the server's bound.
+type checksView struct {
+	Passed    int                `json:"passed,omitempty"`
+	Failed    int                `json:"failed,omitempty"`
+	Errored   int                `json:"errored,omitempty"`
+	Unknown   int                `json:"unknown,omitempty"`
+	NotPassed []checkOutcomeView `json:"not_passed,omitempty"`
+	Omitted   int                `json:"omitted,omitempty"`
+}
+
+// checkOutcomeView is one object that did not pass: fail, error (its condition could
+// not be read) or unknown. A sensitive message is withheld, so there may be none.
+type checkOutcomeView struct {
+	Address         string   `json:"address"`
+	Status          string   `json:"status"`
+	Messages        []string `json:"messages,omitempty"`
+	MessagesOmitted int      `json:"messages_omitted,omitempty"`
 }
 
 // actionOutcomeView is one invocation a round settled: invoked, failed, or skipped
@@ -1392,12 +1417,13 @@ func roundLines(r roundView) []string {
 		out = append(out, "    "+muted(fmt.Sprintf("…(+%d more actions)", r.ActionsOmitted)))
 	}
 	for _, f := range r.CheckFailures {
-		out = append(out, "    "+styles.WarningStyle.Render("check failed: "+f))
+		out = append(out, "    "+styles.ErrorStyle.Render("failed the run: "+f))
 	}
-	for _, w := range r.Warnings {
+	out = append(out, checkLines(r.Checks)...)
+	for _, w := range besideChecks(r.Warnings, r.Checks) {
 		out = append(out, "    "+styles.WarningStyle.Render("⚠ "+w))
 	}
-	for _, d := range r.Diagnostics {
+	for _, d := range besideChecks(r.Diagnostics, r.Checks) {
 		out = append(out, "    "+muted(d))
 	}
 	if r.CancelCause != "" {
@@ -1413,6 +1439,90 @@ func roundLines(r roundView) []string {
 		out = append(out, "    "+styles.ToolErrorMessageStyle.Render(r.Error))
 	}
 	return out
+}
+
+// checkLines renders a round's checks: the counts, then each object that did not
+// pass with its messages. A false check block fails nothing, so they read as warnings.
+func checkLines(c *checksView) []string {
+	if c == nil {
+		return nil
+	}
+	row := "    " + muted("checks")
+	if c.Passed > 0 {
+		row += dot() + muted(fmt.Sprintf("%d passed", c.Passed))
+	}
+	if c.Failed > 0 {
+		row += dot() + styles.WarningStyle.Render(fmt.Sprintf("%d failed", c.Failed))
+	}
+	if c.Errored > 0 {
+		row += dot() + styles.WarningStyle.Render(fmt.Sprintf("%d unreadable", c.Errored))
+	}
+	if c.Unknown > 0 {
+		row += dot() + muted(fmt.Sprintf("%d unknown", c.Unknown))
+	}
+	out := []string{row}
+	for _, o := range c.NotPassed {
+		verdict := "failed"
+		switch o.Status {
+		case "error":
+			verdict = "unreadable"
+		case "unknown":
+			verdict = "unknown"
+		}
+		line := "      " + addr(o.Address) + dot() + styles.WarningStyle.Render(verdict)
+		if len(o.Messages) > 0 {
+			line += muted(": ") + strings.Join(o.Messages, "; ")
+		}
+		if o.MessagesOmitted > 0 {
+			line += muted(fmt.Sprintf(" (+%d more)", o.MessagesOmitted))
+		}
+		out = append(out, line)
+	}
+	if c.Omitted > 0 {
+		out = append(out, "      "+muted(fmt.Sprintf("…(+%d more checks)", c.Omitted)))
+	}
+	return out
+}
+
+// checkReading matches what the plan read of a check: an assert that was false or
+// undecided, or the check's own data source refused. The check's address, in whatever
+// module, leads the line, and where it was read ends it.
+var checkReading = regexp.MustCompile(`(?s)^((?:module\..+\.)?check\.[^ .:]+): ` +
+	`(?:Check block assertion (known after apply)|Check block assertion failed: (.*) \(checked by the .*\)$|(.*) \(read by the data source at .*\)$)`)
+
+// besideChecks is lines without the plan's readings the round's checks already say.
+// They outlive the plan: a check the apply put right still fails among them. A failed
+// reading goes only where its message is listed, or where its check passes now: not
+// listed, with nothing omitted and no unknown one that is only counted. Every other
+// line stays, a withheld message's and a passing check's warnings among them.
+func besideChecks(lines []string, c *checksView) []string {
+	if c == nil {
+		return lines
+	}
+	listed := make(map[string][]string, len(c.NotPassed))
+	unknown := c.Unknown
+	for _, o := range c.NotPassed {
+		listed[o.Address] = o.Messages
+		if o.Status == "unknown" {
+			unknown--
+		}
+	}
+	restPass := c.Omitted == 0 && unknown <= 0
+	return slices.DeleteFunc(slices.Clone(lines), func(l string) bool {
+		m := checkReading.FindStringSubmatch(l)
+		if m == nil {
+			return false
+		}
+		if m[2] != "" {
+			return true
+		}
+		messages, ok := listed[m[1]]
+		if !ok {
+			return restPass
+		}
+		// One of the two is the message, and the other empty.
+		return slices.Contains(messages, m[3]+m[4])
+	})
 }
 
 // planCountsTally renders a plan's counts as "+A ~C -D" (zero buckets omitted, a
