@@ -83,10 +83,14 @@ var preApprovedTurfTools = []string{
 	// and no state, so it is not destructive, and the server's own description
 	// keeps it to the user's words. drift_sources lists the drift sources the
 	// engine's operator registered (server-annotated read-only): it binds and
-	// registers nothing.
+	// registers nothing. check evaluates a workspace's check blocks now: it
+	// configures providers and reads what the checks name with real credentials
+	// (so the server does not mark it read-only), but it changes nothing — no
+	// infrastructure, no state, no setting — so it needs no confirmation.
 	"turf_watch",
 	"turf_drift",
 	"turf_drift_sources",
+	"turf_check",
 	// Runs. up, destroy, refresh, import and invoke each start a convergence and
 	// stop at round 1's plan gate: they submit, and plan and apply nothing. No
 	// start verb approves anything up front. The server marks destroy

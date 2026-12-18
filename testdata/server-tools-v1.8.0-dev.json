@@ -1,6 +1,7 @@
 {
  "apply": {"readOnlyHint": false, "destructiveHint": true},
  "cancel": {"readOnlyHint": false, "destructiveHint": true},
+ "check": {"readOnlyHint": false, "destructiveHint": false},
  "close": {"readOnlyHint": false, "destructiveHint": false},
  "delete": {"readOnlyHint": false, "destructiveHint": true},
  "destroy": {"readOnlyHint": false, "destructiveHint": true},

@@ -115,6 +115,7 @@ func turfToolRenderers() map[string]tool.Builder {
 		"turf_drift":             builder(renderDriftConfig),
 		"turf_watch":             builder(renderWatch),
 		"turf_drift_sources":     builder(renderDriftSources),
+		"turf_check":             builder(renderCheck),
 		"turf_up":                builder(renderConvergence),
 		"turf_destroy":           builder(renderConvergence),
 		"turf_refresh":           builder(renderConvergence),
@@ -335,6 +336,7 @@ var turfToolTargetArgs = map[string][]string{
 	"provider_search":   {"query"},
 	"provider_describe": {"resource_type", "datasource_type", "action_type", "provider"},
 	"read_skill_file":   {"path"},
+	"check":             {"names"},
 }
 
 // errorTarget resolves the request's primary target from the tool-call args, so a failed
@@ -1062,11 +1064,14 @@ type checksView struct {
 
 // checkOutcomeView is one object that did not pass: fail, error (its condition could
 // not be read) or unknown. A sensitive message is withheld, so there may be none.
+// Reason is why an unknown one is unknown, in words (the check tool's; a round's
+// reading carries none).
 type checkOutcomeView struct {
 	Address         string   `json:"address"`
 	Status          string   `json:"status"`
 	Messages        []string `json:"messages,omitempty"`
 	MessagesOmitted int      `json:"messages_omitted,omitempty"`
+	Reason          string   `json:"reason,omitempty"`
 }
 
 // actionOutcomeView is one invocation a round settled: invoked, failed, or skipped
@@ -1455,19 +1460,37 @@ func checkLines(c *checksView) []string {
 	if c.At == "plan" {
 		row = "    " + muted("checks at plan")
 	}
+	if t := checkCountsTally(c); t != "" {
+		row += dot() + t
+	}
+	return append([]string{row}, checkOutcomeRows(c, "      ")...)
+}
+
+// checkCountsTally renders checks' counts: "3 passed · 1 failed · 1 unreadable · 1
+// unknown", zero counts left out. A false check block fails nothing, so a failure
+// reads as a warning.
+func checkCountsTally(c *checksView) string {
+	var parts []string
 	if c.Passed > 0 {
-		row += dot() + muted(fmt.Sprintf("%d passed", c.Passed))
+		parts = append(parts, muted(fmt.Sprintf("%d passed", c.Passed)))
 	}
 	if c.Failed > 0 {
-		row += dot() + styles.WarningStyle.Render(fmt.Sprintf("%d failed", c.Failed))
+		parts = append(parts, styles.WarningStyle.Render(fmt.Sprintf("%d failed", c.Failed)))
 	}
 	if c.Errored > 0 {
-		row += dot() + styles.WarningStyle.Render(fmt.Sprintf("%d unreadable", c.Errored))
+		parts = append(parts, styles.WarningStyle.Render(fmt.Sprintf("%d unreadable", c.Errored)))
 	}
 	if c.Unknown > 0 {
-		row += dot() + muted(fmt.Sprintf("%d unknown", c.Unknown))
+		parts = append(parts, muted(fmt.Sprintf("%d unknown", c.Unknown)))
 	}
-	out := []string{row}
+	return strings.Join(parts, dot())
+}
+
+// checkOutcomeRows renders each object that did not pass, one row each: its
+// address, its verdict, its messages ("addr · failed: msg; msg") and, for an
+// unknown one, why; then the count past the server's bound.
+func checkOutcomeRows(c *checksView, indent string) []string {
+	var out []string
 	for _, o := range c.NotPassed {
 		verdict := "failed"
 		switch o.Status {
@@ -1476,17 +1499,29 @@ func checkLines(c *checksView) []string {
 		case "unknown":
 			verdict = "unknown"
 		}
-		line := "      " + addr(o.Address) + dot() + styles.WarningStyle.Render(verdict)
-		if len(o.Messages) > 0 {
-			line += muted(": ") + strings.Join(o.Messages, "; ")
-		}
-		if o.MessagesOmitted > 0 {
-			line += muted(fmt.Sprintf(" (+%d more)", o.MessagesOmitted))
+		line := indent + addr(o.Address) + dot() + styles.WarningStyle.Render(verdict) +
+			messagesWords(o.Messages, o.MessagesOmitted)
+		if o.Reason != "" {
+			line += dot() + muted(o.Reason)
 		}
 		out = append(out, line)
 	}
 	if c.Omitted > 0 {
-		out = append(out, "      "+muted(fmt.Sprintf("…(+%d more checks)", c.Omitted)))
+		out = append(out, indent+muted(fmt.Sprintf("…(+%d more checks)", c.Omitted)))
+	}
+	return out
+}
+
+// messagesWords is a check's messages as a row's tail: ": msg; msg (+2 more)", or
+// " (+2 more)" when every one was left out for size; "" when there are none (a
+// sensitive message is withheld).
+func messagesWords(messages []string, omitted int) string {
+	var out string
+	if len(messages) > 0 {
+		out = muted(": ") + strings.Join(messages, "; ")
+	}
+	if omitted > 0 {
+		out += muted(fmt.Sprintf(" (+%d more)", omitted))
 	}
 	return out
 }
@@ -3002,6 +3037,9 @@ type driftSettingsView struct {
 	Settle  float64 `json:"settle"`
 	Sweep   any     `json:"sweep"`
 	Confirm string  `json:"confirm,omitempty"`
+	// Checks is the seconds between evaluations of the check blocks between runs;
+	// absent when the interval is off.
+	Checks float64 `json:"checks,omitempty"`
 	// Sources is the drift sources the workspace binds (1.6), one per provider
 	// configuration.
 	Sources []driftBindingView `json:"sources,omitempty"`
@@ -3025,14 +3063,19 @@ type driftConfigView struct {
 }
 
 // driftNoticeView is one open drift notice: an address, its class and the changed
-// attribute paths, as the engine capped and redacted them.
+// attribute paths, as the engine capped and redacted them. A check_failed notice
+// names a check block and carries its messages instead (the check's author's text,
+// a sensitive one withheld), and why it is unknown when it is.
 type driftNoticeView struct {
-	Address   string   `json:"address"`
-	Class     string   `json:"class"`
-	Paths     []string `json:"paths,omitempty"`
-	Source    string   `json:"source,omitempty"`
-	FirstSeen string   `json:"first_seen,omitempty"`
-	New       bool     `json:"new,omitempty"`
+	Address         string   `json:"address"`
+	Class           string   `json:"class"`
+	Paths           []string `json:"paths,omitempty"`
+	Source          string   `json:"source,omitempty"`
+	FirstSeen       string   `json:"first_seen,omitempty"`
+	Messages        []string `json:"messages,omitempty"`
+	MessagesOmitted int      `json:"messages_omitted,omitempty"`
+	Reason          string   `json:"reason,omitempty"`
+	New             bool     `json:"new,omitempty"`
 }
 
 // driftBlockView is a workspace's open drift as status and watch report it: the
@@ -3053,13 +3096,15 @@ type watchView struct {
 }
 
 // driftClasses is the notice classes in the server's severity order, each with the
-// color its count and rows take: gone is red (the object is not there), a change
-// the configuration makes or reads is a warning, and a signal nothing has read yet
-// is neutral.
+// color its count and rows take: a check block failing between runs leads and is
+// red, as on the console, and so is gone (the object is not there); a change the
+// configuration makes or reads is a warning, and a signal nothing has read yet is
+// neutral.
 var driftClasses = []struct {
 	name string
 	c    color.Color
 }{
+	{"check_failed", styles.Error},
 	{"gone", styles.Error},
 	{"configured", styles.Warning},
 	{"referenced", styles.Warning},
@@ -3113,7 +3158,11 @@ func driftNoticeLines(b *driftBlockView, indent string) []string {
 		if n.New {
 			row += keyword("new") + " "
 		}
-		row += addr(n.Address) + dot() + colored(n.Class, driftClassColor(n.Class))
+		row += addr(n.Address) + dot() + colored(n.Class, driftClassColor(n.Class)) +
+			messagesWords(n.Messages, n.MessagesOmitted)
+		if n.Reason != "" {
+			row += dot() + muted(n.Reason)
+		}
 		if len(n.Paths) > 0 {
 			row += dot() + muted(strings.Join(n.Paths, ", "))
 		}
@@ -3167,8 +3216,9 @@ func secondsWords(sec float64) string {
 	}
 }
 
-// driftSettingsWords renders the settings: "settle 30s · sweep 1h", confirm only
-// when it is off (why every notice stays unconfirmed).
+// driftSettingsWords renders the settings: "settle 30s · sweep 1h · checks 5m",
+// confirm only when it is off (why every notice stays unconfirmed), the checks
+// interval only when it is on.
 func driftSettingsWords(st *driftSettingsView) string {
 	if st == nil {
 		return ""
@@ -3182,6 +3232,9 @@ func driftSettingsWords(st *driftSettingsView) string {
 	}
 	if st.Confirm != "" {
 		out += dot() + muted("confirm "+st.Confirm)
+	}
+	if st.Checks > 0 {
+		out += dot() + muted("checks "+secondsWords(st.Checks))
 	}
 	return out
 }
@@ -3324,6 +3377,75 @@ func renderDriftSources(msg *types.Message, s spinner.Spinner, ss service.Sessio
 		for _, p := range src.Providers {
 			detail = append(detail, "  "+addr(p.Provider)+dot()+driftHeardWord(p.Heard))
 		}
+	}
+	return lineWithDetail(msg, s, ss, summary, detail, width)
+}
+
+// --- turf_check -------------------------------------------------------------
+//
+// check evaluates a workspace's check blocks now, against the providers. The line
+// leads with the workspace and counts the checks by status, as a round's checks
+// row does; expanded, one row per check that did not pass (its messages, and why
+// an unknown one is unknown), then when they were evaluated. A pass is counted,
+// not listed. held (a run holds the workspace and evaluates the checks itself) and
+// pending (the engine did not answer in time; the evaluation goes on there) say
+// so. The note and next are the agent's.
+
+type checkView struct {
+	Outcome        string      `json:"outcome"`
+	WorkspaceAlias string      `json:"workspace_alias"`
+	Evaluated      string      `json:"evaluated,omitempty"`
+	Checks         *checksView `json:"checks,omitempty"`
+	Uncounted      int         `json:"uncounted,omitempty"`
+	Note           string      `json:"note,omitempty"`
+}
+
+// checkTarget is the workspace a check call acts on, and the checks it names.
+func checkTarget(msg *types.Message, alias string) string {
+	out := addr(workspaceOrDefault(msg, alias))
+	if names := argString(msg, "names"); names != "" {
+		out += dot() + muted(names)
+	}
+	return out
+}
+
+func renderCheck(msg *types.Message, s spinner.Spinner, ss service.SessionStateReader, width, _ int) string {
+	if running(msg) {
+		return line(msg, s, checkTarget(msg, "")+dot()+muted("evaluating…"), width)
+	}
+	var c checkView
+	if !parseContent(msg, &c) {
+		return fallbackLine(msg, s, ss, width)
+	}
+	summary := checkTarget(msg, c.WorkspaceAlias)
+	var detail []string
+	switch c.Outcome {
+	case "evaluated":
+		switch {
+		case c.Checks == nil:
+			summary += dot() + muted("no checks declared")
+		case c.Checks.Failed+c.Checks.Errored+c.Checks.Unknown == 0:
+			summary += dot() + bold("passing", styles.Success) + dot() + checkCountsTally(c.Checks)
+		default:
+			summary += dot() + checkCountsTally(c.Checks)
+		}
+		if c.Checks != nil {
+			detail = checkOutcomeRows(c.Checks, "")
+		}
+		if c.Uncounted > 0 {
+			detail = append(detail, muted(fmt.Sprintf("…(+%d uncounted)", c.Uncounted)))
+		}
+		if c.Evaluated != "" {
+			detail = append(detail, muted("evaluated "+c.Evaluated))
+		}
+	case "held":
+		summary += dot() + bold("held", styles.TextMuted)
+		summary += dot() + muted("a run evaluates them")
+	case "pending":
+		summary += dot() + bold("pending", styles.Warning) + dot() + muted("still evaluating in the engine")
+	case "":
+	default:
+		summary += dot() + bold(c.Outcome, styles.TextMuted)
 	}
 	return lineWithDetail(msg, s, ss, summary, detail, width)
 }

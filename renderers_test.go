@@ -13,6 +13,7 @@ import (
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tui/animation"
 	"github.com/docker/docker-agent/pkg/tui/service"
+	"github.com/docker/docker-agent/pkg/tui/styles"
 	"github.com/docker/docker-agent/pkg/tui/types"
 )
 
@@ -1711,9 +1712,12 @@ func TestWorkspaceDelete_Summary(t *testing.T) {
 // up → plan → apply, then drift and watch; the server ran with --deadline 8s so
 // a watch would return waiting). A watch that finds drift needs a drifted object,
 // which that run had none of: watchDrift is written as the server's types spell
-// it (internal/tools drift.go driftFact, watch.go watchResult).
+// it (internal/tools drift.go driftFact, watch.go watchResult). The checks interval
+// (driftConfigured's checks, the coverage's "checks every 5m") and watchDrift's
+// check_failed notice are written as the server that added the check tool spells
+// them.
 const (
-	driftConfigured = `{"outcome":"configured","workspace_alias":"default","settings":{"settle":30,"sweep":3600},"ended":true,
+	driftConfigured = `{"outcome":"configured","workspace_alias":"default","settings":{"settle":30,"sweep":3600,"checks":300},"ended":true,
 		"next":{"tool":"watch","args":{"workspace_alias":"default"}},
 		"note":"Drift detection is on for workspace default, with the settings named; the rest stand. Call watch to wait for drift."}`
 	driftStored = `{"outcome":"stored","workspace_alias":"default","settings":{"settle":30,"sweep":3600},"ended":true,
@@ -1733,12 +1737,14 @@ const (
 		"note":"The workspace has no state yet (nothing applied), so nothing watches workspace default for drift and watch would never wake: do not call watch on it again. A plan reads every object: up, then plan, is the drift report."}`
 
 	watchDrift = `{"outcome":"drift","workspace_alias":"prod",
-		"drift":{"counts":{"gone":1,"configured":2},
+		"drift":{"counts":{"check_failed":1,"gone":1,"configured":2},
 			"notices":[
+				{"address":"check.api","class":"check_failed","first_seen":"2026-11-26T09:58:00Z","new":true,
+					"messages":["api answers 503."],"messages_omitted":1,"reason":"reads aws_instance.web, which has an open drift notice"},
 				{"address":"aws_s3_bucket.logs","class":"gone","source":"sweep","first_seen":"2026-11-26T10:00:00Z","new":true},
 				{"address":"aws_instance.web","class":"configured","paths":["instance_type","tags.Owner"],"source":"sweep","first_seen":"2026-11-26T10:01:00Z","new":true},
 				{"address":"aws_security_group.web","class":"configured","paths":["ingress"],"source":"sweep","first_seen":"2026-11-26T09:00:00Z"}],
-			"coverage":"12 swept (each read within 40m); settle 30s, sweep cycle 1h"},
+			"coverage":"12 swept (each read within 40m); settle 30s, sweep cycle 1h, checks every 5m"},
 		"cursor":"w2.eyJ2Ijo5LCJiIjoxNzk1NzQwMDQ3NTk5fQ.AAAAAQ","ended":true,
 		"next":{"tool":"up","args":{"workspace_alias":"prod"}},
 		"note":"New drift on workspace prod. Call up (next), then, at its plan gate, plan({ convergence_id, refresh_drift: true }), which reads only what drifted and plans every other row from its record. Approve its plan as any plan. Then watch again with this cursor."}`
@@ -1748,7 +1754,7 @@ func TestDriftConfig_Outcomes(t *testing.T) {
 	for _, tc := range []struct {
 		name, content, args, want string
 	}{
-		{"configured", driftConfigured, `{"enabled":true,"sweep":3600}`, "Configure Drift default · detection on · settle 30s · sweep 1h"},
+		{"configured", driftConfigured, `{"enabled":true,"sweep":3600,"checks":300}`, "Configure Drift default · detection on · settle 30s · sweep 1h · checks 5m"},
 		{"stored", driftStored, `{"sweep":3600}`, "Configure Drift default · settings stored · detection off · settle 30s · sweep 1h"},
 		{"disabled", driftDisabled, `{"enabled":false}`, "Configure Drift default · detection off · settle 30s · sweep 1h"},
 		{"disabled before any state", `{"outcome":"disabled","workspace_alias":"default","ended":true}`, `{"enabled":false}`, "Configure Drift default · detection off"},
@@ -1799,7 +1805,7 @@ func TestWatch_Outcomes(t *testing.T) {
 		{"waiting carries no alias", watchWaiting, `{}`, "Watch for Drift default · nothing new yet · still watching"},
 		{"waiting on a named workspace", watchWaiting, `{"workspace_alias":"prod"}`, "prod · nothing new yet"},
 		{"unwatched", watchUnwatchedNeverOn, `{}`, "Watch for Drift default · not watched"},
-		{"drift", watchDrift, `{"workspace_alias":"prod","cursor":"now"}`, "Watch for Drift prod · 2 new drift notice(s) · 1 gone · 2 configured"},
+		{"drift", watchDrift, `{"workspace_alias":"prod","cursor":"now"}`, "Watch for Drift prod · 3 new drift notice(s) · 1 check_failed · 1 gone · 2 configured"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out := plainNorm(renderWithArgs("turf_watch", tc.content, tc.args, hiddenState{}, 1))
@@ -1816,10 +1822,12 @@ func TestWatch_Outcomes(t *testing.T) {
 func TestWatch_DriftListsNotices(t *testing.T) {
 	shown := plainNorm(renderWithArgs("turf_watch", watchDrift, `{"workspace_alias":"prod"}`, service.StaticSessionState{}, 10))
 	for _, want := range []string{
+		"new check.api · check_failed: api answers 503. (+1 more) · reads aws_instance.web, which has an open drift notice ·",
+		"first seen 2026-11-26T09:58:00Z",
 		"new aws_s3_bucket.logs · gone · via sweep · first seen 2026-11-26T10:00:00Z",
 		"new aws_instance.web · configured · instance_type, tags.Owner · via sweep",
 		"aws_security_group.web · configured · ingress",
-		"coverage: 12 swept (each read within 40m); settle 30s, sweep cycle 1h",
+		"coverage: 12 swept (each read within 40m); settle 30s, sweep cycle 1h, checks every 5m",
 	} {
 		if !strings.Contains(shown, want) {
 			t.Fatalf("turf_watch drift missing %q:\n%s", want, shown)
@@ -1849,14 +1857,16 @@ func TestWatch_UnwatchedSaysWhy(t *testing.T) {
 // the same driftFact a watch carries, written as the server's types spell it.
 func TestWorkspaceShow_Drift(t *testing.T) {
 	const content = `{"workspaces":[{"workspace_alias":"prod","config_path":"infra/web","workspace_name":"default","opened_at":"2026-11-26T09:00:00Z",
-		"drift":{"counts":{"configured":1,"unconfirmed":1},
-			"notices":[{"address":"aws_instance.web","class":"configured","paths":["instance_type"],"source":"sweep"},
+		"drift":{"counts":{"check_failed":1,"configured":1,"unconfirmed":1},
+			"notices":[{"address":"module.app.check.health","class":"check_failed","messages":["health is 503.","retry later."]},
+				{"address":"aws_instance.web","class":"configured","paths":["instance_type"],"source":"sweep"},
 				{"address":"aws_s3_bucket.logs","class":"unconfirmed","source":"sweep"}],
 			"omitted":3,"coverage":"12 swept","next":{"tool":"up","args":{"workspace_alias":"prod"}},"note":"Drift notices: …"}},
 		{"workspace_alias":"dev","workspace_name":"dev","opened_at":"t","drift":{"coverage":"4 swept (first cycle at 1/4)"}}]}`
 	shown := plainNorm(renderFor("turf_status", content, service.StaticSessionState{}))
 	for _, want := range []string{
-		"drift: 1 configured · 1 unconfirmed",
+		"drift: 1 check_failed · 1 configured · 1 unconfirmed",
+		"module.app.check.health · check_failed: health is 503.; retry later.",
 		"aws_instance.web · configured · instance_type · via sweep",
 		"aws_s3_bucket.logs · unconfirmed · via sweep",
 		"…(+3 more)",
@@ -1870,6 +1880,98 @@ func TestWorkspaceShow_Drift(t *testing.T) {
 	}
 	if strings.Contains(shown, "Drift notices:") {
 		t.Fatalf("the drift note is the agent's:\n%s", shown)
+	}
+}
+
+// The check fixtures are written as the server's check tool spells its result
+// (internal/tools check.go checkResult, convergence.ChecksOfStates).
+const (
+	checkFailing = `{"outcome":"evaluated","workspace_alias":"prod","evaluated":"2026-12-18T20:01:02Z",
+		"checks":{"passed":3,"failed":3,"errored":1,"unknown":1,"omitted":2,"not_passed":[
+			{"address":"check.api","status":"fail","messages":["api answers 503."],"messages_omitted":1},
+			{"address":"module.db.check.backup","status":"error","messages":["no such bucket"]},
+			{"address":"check.cert","status":"unknown","reason":"reads aws_acm_certificate.web, which is not yet known"}]},
+		"uncounted":4,
+		"note":"5 check(s) on workspace prod did not pass: 3 failed. Read each one's messages, follow the operator's runbook for it, then call check with its names to verify."}`
+	checkPassing = `{"outcome":"evaluated","workspace_alias":"default","evaluated":"2026-12-18T20:01:02Z","checks":{"passed":2},
+		"note":"Every check evaluated on workspace default passes (2)."}`
+	checkNoneDeclared = `{"outcome":"evaluated","workspace_alias":"default",
+		"note":"No check was evaluated on workspace default: the configuration, as the last converged run left it, declares none."}`
+	checkHeld = `{"outcome":"held","workspace_alias":"prod","next":{"tool":"apply","args":{"convergence_id":"p-7f3a"}},
+		"note":"Convergence p-7f3a holds workspace prod, and that run evaluates the checks itself: each of its rounds carries them (rounds[].checks). Call check again once it has ended."}`
+	checkPending = `{"outcome":"pending","workspace_alias":"prod",
+		"note":"The engine did not answer within 5m. The evaluation goes on in the engine: with drift detection on its results are filed. Call check again with fewer names for a quicker answer."}`
+	checkUndeclared = `check.nope is not a check block the configuration declares; it declares: check.api, check.cert`
+)
+
+func TestCheck_Outcomes(t *testing.T) {
+	for _, tc := range []struct {
+		name, content, args, want string
+	}{
+		{"failing", checkFailing, `{"workspace_alias":"prod"}`, "Evaluate Checks prod · 3 passed · 3 failed · 1 unreadable · 1 unknown"},
+		{"passing", checkPassing, `{}`, "Evaluate Checks default · passing · 2 passed"},
+		{"named", checkPassing, `{"names":["check.api","check.db"]}`, "Evaluate Checks default · check.api, check.db · passing · 2 passed"},
+		{"none declared", checkNoneDeclared, `{}`, "Evaluate Checks default · no checks declared"},
+		{"held", checkHeld, `{"workspace_alias":"prod"}`, "Evaluate Checks prod · held · a run evaluates them"},
+		{"held, another note", `{"outcome":"held","workspace_alias":"prod"}`, `{}`, "prod · held · a run evaluates them"},
+		{"pending", checkPending, `{"workspace_alias":"prod"}`, "Evaluate Checks prod · pending · still evaluating in the engine"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := plainNorm(renderWithArgs("turf_check", tc.content, tc.args, hiddenState{}, 1))
+			if !strings.Contains(out, tc.want) {
+				t.Fatalf("turf_check %s: %q, want %q", tc.name, out, tc.want)
+			}
+			if strings.Contains(out, "runbook") || strings.Contains(out, "Call check") || strings.Contains(out, "apply") {
+				t.Fatalf("the note and next are the agent's: %q", out)
+			}
+		})
+	}
+}
+
+func TestCheck_ListsWhatDidNotPass(t *testing.T) {
+	shown := plainNorm(renderWithArgs("turf_check", checkFailing, `{"workspace_alias":"prod"}`, service.StaticSessionState{}, 10))
+	for _, want := range []string{
+		"check.api · failed: api answers 503. (+1 more)",
+		"module.db.check.backup · unreadable: no such bucket",
+		"check.cert · unknown · reads aws_acm_certificate.web, which is not yet known",
+		"…(+2 more checks)",
+		"…(+4 uncounted)",
+		"evaluated 2026-12-18T20:01:02Z",
+	} {
+		if !strings.Contains(shown, want) {
+			t.Fatalf("turf_check missing %q:\n%s", want, shown)
+		}
+	}
+	if strings.Contains(shown, "runbook") {
+		t.Fatalf("the note is the agent's:\n%s", shown)
+	}
+}
+
+func TestCheck_RunningAndRefused(t *testing.T) {
+	msg := &types.Message{
+		ToolStatus: types.ToolStatusRunning,
+		ToolCall:   tools.ToolCall{Function: tools.FunctionCall{Name: "turf_check", Arguments: `{"workspace_alias":"prod","names":["check.api"]}`}},
+	}
+	b := turfToolRenderers()["turf_check"](animation.NewRuntime(), msg, hiddenState{})
+	b.SetSize(120, 1)
+	if out, want := plainNorm(b.View()), "Evaluate Checks prod · check.api · evaluating…"; !strings.Contains(out, want) {
+		t.Errorf("running check: %q, want %q", out, want)
+	}
+
+	// A refused name arrives as an MCP error and leads with the names asked for.
+	out := plainNorm(renderErrArgs("turf_check", checkUndeclared, `{"workspace_alias":"prod","names":["check.nope"]}`, service.StaticSessionState{}))
+	if !strings.Contains(out, "Evaluate Checks check.nope · check.nope is not a check block") {
+		t.Fatalf("turf_check refusal: %q", out)
+	}
+	out = plainNorm(renderErrArgs("turf_check", "workspace prod has no state yet", `{"workspace_alias":"prod"}`, service.StaticSessionState{}))
+	if !strings.Contains(out, "Evaluate Checks prod · workspace prod has no state yet") {
+		t.Fatalf("turf_check refusal without names: %q", out)
+	}
+}
+
+func TestDriftClasses_CheckFailedLeadsInRed(t *testing.T) {
+	if driftClasses[0].name != "check_failed" || driftClassColor("check_failed") != styles.Error {
+		t.Fatalf("check_failed must lead the severity order, red: %+v", driftClasses[0])
 	}
 }
 
