@@ -1139,50 +1139,97 @@ func TestConvergence_Checks(t *testing.T) {
 	}
 }
 
-// A check's reading is left out where the round's checks say it, and only there.
-func TestBesideChecks(t *testing.T) {
-	const at = " (checked by the assert at main.tf:3,5-20)"
-	mended := []string{
-		"check.api: Check block assertion failed: the API is down." + at,
-		"check.dns: no such host (read by the data source at main.tf:9,3-20)",
-	}
+func assertFailed(addr, msg string) string {
+	return addr + ": Check block assertion failed: " + msg + " (checked by the assert at main.tf:3,5-20)"
+}
+
+func assertUndecided(addr string) string {
+	return addr + ": Check block assertion known after apply: The condition could not be evaluated at this time"
+}
+
+func readRefused(addr, msg string) string {
+	return addr + ": " + msg + " (read by the data source at main.tf:9,3-20)"
+}
+
+// While the checks are the plan's reading, its lines are left out only where the
+// checks say the same.
+func TestPlanLinesBesideThePlansChecks(t *testing.T) {
 	said := []string{
-		`module.m["a: b"].check.leaf: Check block assertion failed: low.` + at,
-		"check.leaf: Check block assertion failed: two\nlines." + at,
-		"check.read: the provider refused (read by the data source at main.tf:9,3-20)",
-		"check.late: Check block assertion known after apply: The condition could not be evaluated at this time",
+		assertFailed(`module.m["a: b"].check.leaf`, "low."),
+		assertFailed("check.two", "two\nlines."),
+		readRefused("check.read", "the provider refused"),
+		assertUndecided("check.late"),
 	}
 	kept := []string{
-		// A message a listed one only begins.
-		"check.leaf: Check block assertion failed: two\nlines. And more." + at,
 		// The other assert of a listed check, its message withheld.
-		`module.m["a: b"].check.leaf: Check block assertion failed: This check failed, but its message is withheld` + at,
+		assertFailed(`module.m["a: b"].check.leaf`, "This check failed, but its message is withheld"),
+		// A message a listed one only begins.
+		readRefused("check.read", "the provider refused again"),
+		// An undecided assert of a check another assert failed.
+		assertUndecided("check.read"),
+		// Not listed: past the bound, or passing, and the line is all there is.
+		assertFailed("check.gone", "gone."),
 		// A warning about a check that passes.
 		"check.api: Error message refers to sensitive values, so it will not be displayed",
-		"check.broken: Invalid condition result",
 		"aws_instance.w: Warning: check.the docs",
 	}
-	checks := checksView{Passed: 2, Failed: 3, Errored: 1, NotPassed: []checkOutcomeView{
+	checks := checksView{At: "plan", Passed: 1, Failed: 3, Unknown: 1, NotPassed: []checkOutcomeView{
 		{Address: `module.m["a: b"].check.leaf`, Status: "fail", Messages: []string{"low."}},
-		{Address: "check.leaf", Status: "fail", Messages: []string{"two\nlines."}},
+		{Address: "check.two", Status: "fail", Messages: []string{"two\nlines."}},
 		{Address: "check.read", Status: "fail", Messages: []string{"the provider refused"}},
-		{Address: "check.broken", Status: "error"},
+		{Address: "check.late", Status: "unknown"},
 	}}
-	all := slices.Concat(mended, said, kept)
-	if got := besideChecks(all, &checks); !slices.Equal(got, kept) {
+	all := slices.Concat(said, kept)
+	if got := planLines(all, &checks); !slices.Equal(got, kept) {
 		t.Errorf("kept %q\nwant %q", got, kept)
 	}
-	if got := besideChecks(all, nil); !slices.Equal(got, all) {
+	if got := planLines(all, nil); !slices.Equal(got, all) {
 		t.Errorf("with no checks every line stays: %q", got)
 	}
-	// A check that is not listed may still fail, when some were omitted, or be
-	// undecided, when an unknown one is only counted: its line is all there is.
-	omitted, unknown := checks, checks
-	omitted.Omitted, unknown.Unknown = 1, 1
-	for name, c := range map[string]checksView{"omitted": omitted, "unknown": unknown} {
-		if got := besideChecks(all, &c); !slices.Equal(got, slices.Concat(mended, kept)) {
-			t.Errorf("%s: kept %q", name, got)
-		}
+}
+
+// Once the round filed its own reading, the plan's reading of every check is
+// superseded, except where the bounds left that check's present reading out.
+func TestPlanLinesOnceSuperseded(t *testing.T) {
+	plan := []string{
+		assertFailed("check.a", "a is down."), // put right by the apply
+		assertUndecided("check.b"),            // still undecided
+		assertFailed("check.c", "c has 1 replica."),
+		readRefused("check.d", "no such host"),
+		"aws_instance.w: Argument is deprecated",
+	}
+	warnings := []string{
+		assertFailed("check.c", "c has 2 replicas."),
+		"check.c: Error message refers to sensitive values, so it will not be displayed",
+	}
+	filed := checksView{Passed: 2, Failed: 1, Unknown: 1, NotPassed: []checkOutcomeView{
+		{Address: "check.c", Status: "fail", Messages: []string{"c has 2 replicas."}},
+		{Address: "check.b", Status: "unknown"},
+	}}
+	if got, want := planLines(plan, &filed), plan[4:]; !slices.Equal(got, want) {
+		t.Errorf("diagnostics %q\nwant %q", got, want)
+	}
+	if got, want := sameReading(warnings, &filed), warnings[1:]; !slices.Equal(got, want) {
+		t.Errorf("warnings %q\nwant %q", got, want)
+	}
+	// Past the bound, the plan's line may be all that says a check still fails.
+	omitted := filed
+	omitted.Omitted = 1
+	if got, want := planLines(plan, &omitted), []string{plan[0], plan[3], plan[4]}; !slices.Equal(got, want) {
+		t.Errorf("past the bound %q\nwant %q", got, want)
+	}
+	// And a message cut for size stays where its check is listed without it.
+	cut := checksView{Failed: 1, NotPassed: []checkOutcomeView{{Address: "check.c", Status: "fail", MessagesOmitted: 1}}}
+	if got, want := planLines(plan, &cut), []string{plan[2], plan[4]}; !slices.Equal(got, want) {
+		t.Errorf("cut for size %q\nwant %q", got, want)
+	}
+}
+
+// A reading against planned values says so.
+func TestConvergence_ChecksAtPlan(t *testing.T) {
+	got := checkLines(&checksView{At: "plan", Passed: 2})
+	if len(got) != 1 || strings.TrimSpace(plainNorm(got[0])) != "checks at plan · 2 passed" {
+		t.Errorf("at plan: %q", got)
 	}
 }
 

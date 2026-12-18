@@ -1046,8 +1046,12 @@ type roundView struct {
 }
 
 // checksView is a round's check results: the counts, and the objects that did not
-// pass. Omitted counts the failed and unreadable ones past the server's bound.
+// pass, failed then unreadable then undecided. Omitted counts the ones past the
+// server's bound, so one that is not listed passed when nothing is omitted. At is
+// "plan" when this is the plan's reading, against the values it planned, with
+// nothing applied since.
 type checksView struct {
+	At        string             `json:"at,omitempty"`
 	Passed    int                `json:"passed,omitempty"`
 	Failed    int                `json:"failed,omitempty"`
 	Errored   int                `json:"errored,omitempty"`
@@ -1420,10 +1424,10 @@ func roundLines(r roundView) []string {
 		out = append(out, "    "+styles.ErrorStyle.Render("failed the run: "+f))
 	}
 	out = append(out, checkLines(r.Checks)...)
-	for _, w := range besideChecks(r.Warnings, r.Checks) {
+	for _, w := range sameReading(r.Warnings, r.Checks) {
 		out = append(out, "    "+styles.WarningStyle.Render("⚠ "+w))
 	}
-	for _, d := range besideChecks(r.Diagnostics, r.Checks) {
+	for _, d := range planLines(r.Diagnostics, r.Checks) {
 		out = append(out, "    "+muted(d))
 	}
 	if r.CancelCause != "" {
@@ -1448,6 +1452,9 @@ func checkLines(c *checksView) []string {
 		return nil
 	}
 	row := "    " + muted("checks")
+	if c.At == "plan" {
+		row = "    " + muted("checks at plan")
+	}
 	if c.Passed > 0 {
 		row += dot() + muted(fmt.Sprintf("%d passed", c.Passed))
 	}
@@ -1490,24 +1497,22 @@ func checkLines(c *checksView) []string {
 var checkReading = regexp.MustCompile(`(?s)^((?:module\..+\.)?check\.[^ .:]+): ` +
 	`(?:Check block assertion (known after apply)|Check block assertion failed: (.*) \(checked by the .*\)$|(.*) \(read by the data source at .*\)$)`)
 
-// besideChecks is lines without the plan's readings the round's checks already say.
-// They outlive the plan: a check the apply put right still fails among them. A failed
-// reading goes only where its message is listed, or where its check passes now: not
-// listed, with nothing omitted and no unknown one that is only counted. Every other
-// line stays, a withheld message's and a passing check's warnings among them.
-func besideChecks(lines []string, c *checksView) []string {
-	if c == nil {
-		return lines
+// A round says a check twice: in its lines and in its checks. The plan's lines are
+// the round's diagnostics; the apply's, from the finalizer that read the checks
+// again, are among its warnings. A current server leaves out the repeats itself;
+// these keep an older one's results from saying them twice.
+
+// planLines is a round's diagnostics without the plan's readings its checks make
+// redundant. While the checks are the plan's reading too, that is what they say
+// (sameReading). Once the round filed its own, the plan's reading of every check is
+// superseded, whatever its message: a check the apply put right would still fail
+// among them. Such a line stays only where the bounds left the check's present
+// reading out, since nothing else then says it.
+func planLines(lines []string, c *checksView) []string {
+	if c == nil || c.At == "plan" {
+		return sameReading(lines, c)
 	}
-	listed := make(map[string][]string, len(c.NotPassed))
-	unknown := c.Unknown
-	for _, o := range c.NotPassed {
-		listed[o.Address] = o.Messages
-		if o.Status == "unknown" {
-			unknown--
-		}
-	}
-	restPass := c.Omitted == 0 && unknown <= 0
+	listed := listedChecks(c)
 	return slices.DeleteFunc(slices.Clone(lines), func(l string) bool {
 		m := checkReading.FindStringSubmatch(l)
 		if m == nil {
@@ -1516,13 +1521,39 @@ func besideChecks(lines []string, c *checksView) []string {
 		if m[2] != "" {
 			return true
 		}
-		messages, ok := listed[m[1]]
-		if !ok {
-			return restPass
-		}
-		// One of the two is the message, and the other empty.
-		return slices.Contains(messages, m[3]+m[4])
+		o, ok := listed[m[1]]
+		cut := ok && o.MessagesOmitted > 0 && !slices.Contains(o.Messages, m[3]+m[4])
+		return !cut && (ok || c.Omitted == 0)
 	})
+}
+
+// sameReading is lines without what c says of the same reading: an assert that was
+// false, or a data source that was refused, where its message is listed, and an
+// undecided assert where its check is listed unknown. Every other line stays: a
+// withheld message's, an undecided assert's of a check that failed, a check's past
+// the bounds, a passing check's warnings.
+func sameReading(lines []string, c *checksView) []string {
+	if c == nil {
+		return lines
+	}
+	listed := listedChecks(c)
+	return slices.DeleteFunc(slices.Clone(lines), func(l string) bool {
+		m := checkReading.FindStringSubmatch(l)
+		if m == nil {
+			return false
+		}
+		o, ok := listed[m[1]]
+		// One of the last two is the message, and the other empty.
+		return ok && (m[2] != "" && o.Status == "unknown" || m[2] == "" && slices.Contains(o.Messages, m[3]+m[4]))
+	})
+}
+
+func listedChecks(c *checksView) map[string]checkOutcomeView {
+	listed := make(map[string]checkOutcomeView, len(c.NotPassed))
+	for _, o := range c.NotPassed {
+		listed[o.Address] = o
+	}
+	return listed
 }
 
 // planCountsTally renders a plan's counts as "+A ~C -D" (zero buckets omitted, a
