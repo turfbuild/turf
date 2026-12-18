@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"image/color"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -1029,8 +1030,12 @@ type roundView struct {
 	ActionsOmitted int                 `json:"actions_omitted,omitempty"`
 	Diagnostics    []string            `json:"diagnostics,omitempty"`
 	Warnings       []string            `json:"warnings,omitempty"`
-	CheckFailures  []string            `json:"check_failures,omitempty"`
-	CancelCause    string              `json:"cancel_cause,omitempty"`
+	// CheckFailures are the rules that failed the run. Checks is what every check
+	// said, a false check block included, which fails nothing: the plan's reading
+	// until the round applies, then the round's.
+	CheckFailures []string    `json:"check_failures,omitempty"`
+	Checks        *checksView `json:"checks,omitempty"`
+	CancelCause   string      `json:"cancel_cause,omitempty"`
 	// DeclineReason is why the round's plan was declined at its approval point, in
 	// the words of whoever declined it (the convergence ends declined).
 	DeclineReason string `json:"decline_reason,omitempty"`
@@ -1038,6 +1043,30 @@ type roundView struct {
 	// is why its approved plan was never applied (the convergence ends stale).
 	StaleReason string `json:"stale_reason,omitempty"`
 	Error       string `json:"error,omitempty"`
+}
+
+// checksView is a round's check results: the counts, and the objects that did not
+// pass, failed then unreadable then undecided. Omitted counts the ones past the
+// server's bound, so one that is not listed passed when nothing is omitted. At is
+// "plan" when this is the plan's reading, against the values it planned, with
+// nothing applied since.
+type checksView struct {
+	At        string             `json:"at,omitempty"`
+	Passed    int                `json:"passed,omitempty"`
+	Failed    int                `json:"failed,omitempty"`
+	Errored   int                `json:"errored,omitempty"`
+	Unknown   int                `json:"unknown,omitempty"`
+	NotPassed []checkOutcomeView `json:"not_passed,omitempty"`
+	Omitted   int                `json:"omitted,omitempty"`
+}
+
+// checkOutcomeView is one object that did not pass: fail, error (its condition could
+// not be read) or unknown. A sensitive message is withheld, so there may be none.
+type checkOutcomeView struct {
+	Address         string   `json:"address"`
+	Status          string   `json:"status"`
+	Messages        []string `json:"messages,omitempty"`
+	MessagesOmitted int      `json:"messages_omitted,omitempty"`
 }
 
 // actionOutcomeView is one invocation a round settled: invoked, failed, or skipped
@@ -1392,12 +1421,13 @@ func roundLines(r roundView) []string {
 		out = append(out, "    "+muted(fmt.Sprintf("…(+%d more actions)", r.ActionsOmitted)))
 	}
 	for _, f := range r.CheckFailures {
-		out = append(out, "    "+styles.WarningStyle.Render("check failed: "+f))
+		out = append(out, "    "+styles.ErrorStyle.Render("failed the run: "+f))
 	}
-	for _, w := range r.Warnings {
+	out = append(out, checkLines(r.Checks)...)
+	for _, w := range sameReading(r.Warnings, r.Checks) {
 		out = append(out, "    "+styles.WarningStyle.Render("⚠ "+w))
 	}
-	for _, d := range r.Diagnostics {
+	for _, d := range planLines(r.Diagnostics, r.Checks) {
 		out = append(out, "    "+muted(d))
 	}
 	if r.CancelCause != "" {
@@ -1413,6 +1443,136 @@ func roundLines(r roundView) []string {
 		out = append(out, "    "+styles.ToolErrorMessageStyle.Render(r.Error))
 	}
 	return out
+}
+
+// checkLines renders a round's checks: the counts, then each object that did not
+// pass with its messages. A false check block fails nothing, so they read as warnings.
+func checkLines(c *checksView) []string {
+	if c == nil {
+		return nil
+	}
+	row := "    " + muted("checks")
+	if c.At == "plan" {
+		row = "    " + muted("checks at plan")
+	}
+	if c.Passed > 0 {
+		row += dot() + muted(fmt.Sprintf("%d passed", c.Passed))
+	}
+	if c.Failed > 0 {
+		row += dot() + styles.WarningStyle.Render(fmt.Sprintf("%d failed", c.Failed))
+	}
+	if c.Errored > 0 {
+		row += dot() + styles.WarningStyle.Render(fmt.Sprintf("%d unreadable", c.Errored))
+	}
+	if c.Unknown > 0 {
+		row += dot() + muted(fmt.Sprintf("%d unknown", c.Unknown))
+	}
+	out := []string{row}
+	for _, o := range c.NotPassed {
+		verdict := "failed"
+		switch o.Status {
+		case "error":
+			verdict = "unreadable"
+		case "unknown":
+			verdict = "unknown"
+		}
+		line := "      " + addr(o.Address) + dot() + styles.WarningStyle.Render(verdict)
+		if len(o.Messages) > 0 {
+			line += muted(": ") + strings.Join(o.Messages, "; ")
+		}
+		if o.MessagesOmitted > 0 {
+			line += muted(fmt.Sprintf(" (+%d more)", o.MessagesOmitted))
+		}
+		out = append(out, line)
+	}
+	if c.Omitted > 0 {
+		out = append(out, "      "+muted(fmt.Sprintf("…(+%d more checks)", c.Omitted)))
+	}
+	return out
+}
+
+// checkReading matches what a plan or an apply read of a check block: an assert that
+// was false or undecided, or the check's own data source refused. The check's address,
+// in whatever module, leads the line, and where it was read ends it.
+var checkReading = regexp.MustCompile(`(?s)^((?:module\..+\.)?check\.[^ .:]+): ` +
+	`(?:Check block assertion (known after apply)|Check block assertion failed: (.*) \(checked by the .*\)$|(.*) \(read by the data source at .*\)$)`)
+
+// conditionReading matches a condition decided false: a resource's or a data source's
+// precondition or postcondition, or an output's precondition.
+var conditionReading = regexp.MustCompile(`(?s)^(.+?): (?:Resource precondition|Resource postcondition|Module output value precondition) ` +
+	`failed: (.*) \(checked by the (?:precondition|postcondition) at [^()]*\)$`)
+
+// checkLineReading is what a line says of one checked object: its address, whether it
+// says the object is undecided, and otherwise its message.
+func checkLineReading(l string) (address string, undecided bool, message string, ok bool) {
+	if m := checkReading.FindStringSubmatch(l); m != nil {
+		return m[1], m[2] != "", m[3] + m[4], true
+	}
+	if m := conditionReading.FindStringSubmatch(l); m != nil {
+		return m[1], false, m[2], true
+	}
+	return "", false, "", false
+}
+
+// saysMessage reports whether o carries message, whole or cut for size (its start and
+// an ellipsis).
+func (o checkOutcomeView) saysMessage(message string) bool {
+	return slices.ContainsFunc(o.Messages, func(m string) bool {
+		if m == message {
+			return true
+		}
+		cut, ok := strings.CutSuffix(m, "…")
+		return ok && strings.HasPrefix(message, cut)
+	})
+}
+
+// A round says a check twice: in its lines and in its checks. The plan's lines are
+// the round's diagnostics; the apply's, from the finalizer that read the checks
+// again, are among its warnings. A current server leaves out the repeats itself;
+// these keep an older one's results from saying them twice.
+
+// planLines is a round's diagnostics without the plan's readings its checks make
+// redundant. While the checks are the plan's reading too, that is what they say
+// (sameReading). Once the round filed its own, the plan's reading of every check is
+// superseded, whatever its message: a check the apply put right would still fail
+// among them. Past the bounds too, where a plan line cannot be told current from
+// stale and the omitted count says what the list leaves out.
+func planLines(lines []string, c *checksView) []string {
+	if c == nil || c.At == "plan" {
+		return sameReading(lines, c)
+	}
+	return slices.DeleteFunc(slices.Clone(lines), func(l string) bool {
+		_, _, _, ok := checkLineReading(l)
+		return ok
+	})
+}
+
+// sameReading is lines without what c says of the same reading: a false assert or
+// condition, or a refused data source, where its message is listed, and an undecided
+// assert where its check is listed unknown. Every other line stays: a withheld
+// message's, an undecided assert's of a check that failed, a check's past the bounds,
+// a passing check's warnings.
+func sameReading(lines []string, c *checksView) []string {
+	if c == nil {
+		return lines
+	}
+	listed := listedChecks(c)
+	return slices.DeleteFunc(slices.Clone(lines), func(l string) bool {
+		address, undecided, message, ok := checkLineReading(l)
+		if !ok {
+			return false
+		}
+		o, found := listed[address]
+		return found && (undecided && o.Status == "unknown" || !undecided && o.saysMessage(message))
+	})
+}
+
+func listedChecks(c *checksView) map[string]checkOutcomeView {
+	listed := make(map[string]checkOutcomeView, len(c.NotPassed))
+	for _, o := range c.NotPassed {
+		listed[o.Address] = o
+	}
+	return listed
 }
 
 // planCountsTally renders a plan's counts as "+A ~C -D" (zero buckets omitted, a

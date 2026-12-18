@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -1106,6 +1107,171 @@ func TestConvergence_ActionOutcomes(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("action outcomes missing %q:\n%s", want, out)
 		}
+	}
+}
+
+// A round's checks are one line of counts and a line for each object that did not
+// pass, with its messages.
+func TestConvergence_Checks(t *testing.T) {
+	const content = `{"convergence_id":"p-6","workspace_alias":"default","kind":"up","outcome":"converged","ended":true,
+		"rounds":[{"round":1,"status":"applied","approval":"asked","planned":1,"deferred":0,"applied":1,
+			"diagnostics":["check.web: Check block assertion failed: web answered 502. (checked by the assert at main.tf:7,3-9)",
+				"Argument is deprecated: use other"],
+			"checks":{"passed":3,"failed":2,"errored":1,"unknown":4,"omitted":7,"not_passed":[
+				{"address":"check.web","status":"fail","messages":["web answered 502.","no certificate"],"messages_omitted":2},
+				{"address":"module.a[\"x\"].check.secret","status":"fail"},
+				{"address":"check.null","status":"error"}]}}]}`
+	out := plainNorm(renderFor("turf_apply", content, service.StaticSessionState{}))
+	for _, want := range []string{
+		"checks · 3 passed · 2 failed · 1 unreadable · 4 unknown",
+		"check.web · failed: web answered 502.; no certificate (+2 more)",
+		`module.a["x"].check.secret · failed`,
+		"check.null · unreadable",
+		"…(+7 more checks)",
+		"Argument is deprecated: use other",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("checks missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "Check block assertion") {
+		t.Errorf("a listed message is drawn twice:\n%s", out)
+	}
+}
+
+func assertFailed(addr, msg string) string {
+	return addr + ": Check block assertion failed: " + msg + " (checked by the assert at main.tf:3,5-20)"
+}
+
+func assertUndecided(addr string) string {
+	return addr + ": Check block assertion known after apply: The condition could not be evaluated at this time"
+}
+
+func readRefused(addr, msg string) string {
+	return addr + ": " + msg + " (read by the data source at main.tf:9,3-20)"
+}
+
+// While the checks are the plan's reading, its lines are left out only where the
+// checks say the same.
+func TestPlanLinesBesideThePlansChecks(t *testing.T) {
+	said := []string{
+		assertFailed(`module.m["a: b"].check.leaf`, "low."),
+		assertFailed("check.two", "two\nlines."),
+		readRefused("check.read", "the provider refused"),
+		assertUndecided("check.late"),
+	}
+	kept := []string{
+		// The other assert of a listed check, its message withheld.
+		assertFailed(`module.m["a: b"].check.leaf`, "This check failed, but its message is withheld"),
+		// A message a listed one only begins.
+		readRefused("check.read", "the provider refused again"),
+		// An undecided assert of a check another assert failed.
+		assertUndecided("check.read"),
+		// Not listed: past the bound, or passing, and the line is all there is.
+		assertFailed("check.gone", "gone."),
+		// A warning about a check that passes.
+		"check.api: Error message refers to sensitive values, so it will not be displayed",
+		"aws_instance.w: Warning: check.the docs",
+	}
+	checks := checksView{At: "plan", Passed: 1, Failed: 3, Unknown: 1, NotPassed: []checkOutcomeView{
+		{Address: `module.m["a: b"].check.leaf`, Status: "fail", Messages: []string{"low."}},
+		{Address: "check.two", Status: "fail", Messages: []string{"two\nlines."}},
+		{Address: "check.read", Status: "fail", Messages: []string{"the provider refused"}},
+		{Address: "check.late", Status: "unknown"},
+	}}
+	all := slices.Concat(said, kept)
+	if got := planLines(all, &checks); !slices.Equal(got, kept) {
+		t.Errorf("kept %q\nwant %q", got, kept)
+	}
+	if got := planLines(all, nil); !slices.Equal(got, all) {
+		t.Errorf("with no checks every line stays: %q", got)
+	}
+}
+
+// Once the round filed its own reading, the plan's reading of every check is
+// superseded, except where the bounds left that check's present reading out.
+func TestPlanLinesOnceSuperseded(t *testing.T) {
+	plan := []string{
+		assertFailed("check.a", "a is down."), // put right by the apply
+		assertUndecided("check.b"),            // still undecided
+		assertFailed("check.c", "c has 1 replica."),
+		readRefused("check.d", "no such host"),
+		"aws_instance.w: Argument is deprecated",
+	}
+	warnings := []string{
+		assertFailed("check.c", "c has 2 replicas."),
+		"check.c: Error message refers to sensitive values, so it will not be displayed",
+	}
+	filed := checksView{Passed: 2, Failed: 1, Unknown: 1, NotPassed: []checkOutcomeView{
+		{Address: "check.c", Status: "fail", Messages: []string{"c has 2 replicas."}},
+		{Address: "check.b", Status: "unknown"},
+	}}
+	if got, want := planLines(plan, &filed), plan[4:]; !slices.Equal(got, want) {
+		t.Errorf("diagnostics %q\nwant %q", got, want)
+	}
+	if got, want := sameReading(warnings, &filed), warnings[1:]; !slices.Equal(got, want) {
+		t.Errorf("warnings %q\nwant %q", got, want)
+	}
+	// Past the bound too: there a plan line cannot be told current from stale.
+	omitted := filed
+	omitted.Omitted = 1
+	if got, want := planLines(plan, &omitted), plan[4:]; !slices.Equal(got, want) {
+		t.Errorf("past the bound %q\nwant %q", got, want)
+	}
+}
+
+// A condition the checks list is not said again among the warnings, and a message the
+// server cut for size still says its line.
+func TestSameReadingConditionsAndCutMessages(t *testing.T) {
+	post := "aws_instance.w: Resource postcondition failed: w is not ready. (checked by the postcondition at main.tf:9,5-17)"
+	out := `module.m["a: b"].output.v: Module output value precondition failed: v is empty. (checked by the precondition at m/main.tf:3,5-16)`
+	other := "aws_instance.x: Resource postcondition failed: x is slow. (checked by the postcondition at main.tf:19,5-17)"
+	long := assertFailed("check.b", strings.Repeat("m", 1100))
+	c := checksView{Failed: 4, NotPassed: []checkOutcomeView{
+		{Address: "aws_instance.w", Status: "fail", Messages: []string{"w is not ready."}},
+		{Address: `module.m["a: b"].output.v`, Status: "fail", Messages: []string{"v is empty."}},
+		{Address: "aws_instance.x", Status: "fail", Messages: []string{"x is slower."}},
+		{Address: "check.b", Status: "fail", Messages: []string{strings.Repeat("m", 1000) + "…"}},
+	}}
+	if got, want := sameReading([]string{post, out, other, long}, &c), []string{other}; !slices.Equal(got, want) {
+		t.Errorf("kept %q\nwant %q", got, want)
+	}
+}
+
+// A reading against planned values says so.
+func TestConvergence_ChecksAtPlan(t *testing.T) {
+	got := checkLines(&checksView{At: "plan", Passed: 2})
+	if len(got) != 1 || strings.TrimSpace(plainNorm(got[0])) != "checks at plan · 2 passed" {
+		t.Errorf("at plan: %q", got)
+	}
+}
+
+// Nothing checked draws no line, and all passed draws the count alone.
+func TestConvergence_ChecksWithNothingToSay(t *testing.T) {
+	if got := roundLines(roundView{Round: 1, Status: "applied", Diagnostics: []string{"check.a: note"}}); len(got) != 2 {
+		t.Errorf("no checks: %q", got)
+	}
+	got := checkLines(&checksView{Passed: 5})
+	if len(got) != 1 || strings.TrimSpace(plainNorm(got[0])) != "checks · 5 passed" {
+		t.Errorf("all passed: %q", got)
+	}
+}
+
+// A rule that failed the run does not read like a check that failed.
+func TestConvergence_RuleThatFailedTheRun(t *testing.T) {
+	const content = `{"convergence_id":"p-6","workspace_alias":"default","kind":"up","outcome":"failed","ended":true,
+		"rounds":[{"round":1,"status":"applied","approval":"asked","planned":1,"deferred":0,"applied":1,
+			"check_failures":["var.size: too small"],
+			"checks":{"failed":2,"not_passed":[{"address":"check.web","status":"fail","messages":["web answered 502."]},
+				{"address":"var.size","status":"fail","messages":["too small"]}]}}]}`
+	out := plainNorm(renderErr("turf_apply", content, service.StaticSessionState{}))
+	for _, want := range []string{"failed the run: var.size: too small", "check.web · failed: web answered 502."} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "check failed:") {
+		t.Errorf("the rule still reads as a check:\n%s", out)
 	}
 }
 
