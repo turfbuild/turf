@@ -1212,16 +1212,29 @@ func TestPlanLinesOnceSuperseded(t *testing.T) {
 	if got, want := sameReading(warnings, &filed), warnings[1:]; !slices.Equal(got, want) {
 		t.Errorf("warnings %q\nwant %q", got, want)
 	}
-	// Past the bound, the plan's line may be all that says a check still fails.
+	// Past the bound too: there a plan line cannot be told current from stale.
 	omitted := filed
 	omitted.Omitted = 1
-	if got, want := planLines(plan, &omitted), []string{plan[0], plan[3], plan[4]}; !slices.Equal(got, want) {
+	if got, want := planLines(plan, &omitted), plan[4:]; !slices.Equal(got, want) {
 		t.Errorf("past the bound %q\nwant %q", got, want)
 	}
-	// And a message cut for size stays where its check is listed without it.
-	cut := checksView{Failed: 1, NotPassed: []checkOutcomeView{{Address: "check.c", Status: "fail", MessagesOmitted: 1}}}
-	if got, want := planLines(plan, &cut), []string{plan[2], plan[4]}; !slices.Equal(got, want) {
-		t.Errorf("cut for size %q\nwant %q", got, want)
+}
+
+// A condition the checks list is not said again among the warnings, and a message the
+// server cut for size still says its line.
+func TestSameReadingConditionsAndCutMessages(t *testing.T) {
+	post := "aws_instance.w: Resource postcondition failed: w is not ready. (checked by the postcondition at main.tf:9,5-17)"
+	out := `module.m["a: b"].output.v: Module output value precondition failed: v is empty. (checked by the precondition at m/main.tf:3,5-16)`
+	other := "aws_instance.x: Resource postcondition failed: x is slow. (checked by the postcondition at main.tf:19,5-17)"
+	long := assertFailed("check.b", strings.Repeat("m", 1100))
+	c := checksView{Failed: 4, NotPassed: []checkOutcomeView{
+		{Address: "aws_instance.w", Status: "fail", Messages: []string{"w is not ready."}},
+		{Address: `module.m["a: b"].output.v`, Status: "fail", Messages: []string{"v is empty."}},
+		{Address: "aws_instance.x", Status: "fail", Messages: []string{"x is slower."}},
+		{Address: "check.b", Status: "fail", Messages: []string{strings.Repeat("m", 1000) + "…"}},
+	}}
+	if got, want := sameReading([]string{post, out, other, long}, &c), []string{other}; !slices.Equal(got, want) {
+		t.Errorf("kept %q\nwant %q", got, want)
 	}
 }
 

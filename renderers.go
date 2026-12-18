@@ -1491,11 +1491,40 @@ func checkLines(c *checksView) []string {
 	return out
 }
 
-// checkReading matches what the plan read of a check: an assert that was false or
-// undecided, or the check's own data source refused. The check's address, in whatever
-// module, leads the line, and where it was read ends it.
+// checkReading matches what a plan or an apply read of a check block: an assert that
+// was false or undecided, or the check's own data source refused. The check's address,
+// in whatever module, leads the line, and where it was read ends it.
 var checkReading = regexp.MustCompile(`(?s)^((?:module\..+\.)?check\.[^ .:]+): ` +
 	`(?:Check block assertion (known after apply)|Check block assertion failed: (.*) \(checked by the .*\)$|(.*) \(read by the data source at .*\)$)`)
+
+// conditionReading matches a condition decided false: a resource's or a data source's
+// precondition or postcondition, or an output's precondition.
+var conditionReading = regexp.MustCompile(`(?s)^(.+?): (?:Resource precondition|Resource postcondition|Module output value precondition) ` +
+	`failed: (.*) \(checked by the (?:precondition|postcondition) at [^()]*\)$`)
+
+// checkLineReading is what a line says of one checked object: its address, whether it
+// says the object is undecided, and otherwise its message.
+func checkLineReading(l string) (address string, undecided bool, message string, ok bool) {
+	if m := checkReading.FindStringSubmatch(l); m != nil {
+		return m[1], m[2] != "", m[3] + m[4], true
+	}
+	if m := conditionReading.FindStringSubmatch(l); m != nil {
+		return m[1], false, m[2], true
+	}
+	return "", false, "", false
+}
+
+// saysMessage reports whether o carries message, whole or cut for size (its start and
+// an ellipsis).
+func (o checkOutcomeView) saysMessage(message string) bool {
+	return slices.ContainsFunc(o.Messages, func(m string) bool {
+		if m == message {
+			return true
+		}
+		cut, ok := strings.CutSuffix(m, "…")
+		return ok && strings.HasPrefix(message, cut)
+	})
+}
 
 // A round says a check twice: in its lines and in its checks. The plan's lines are
 // the round's diagnostics; the apply's, from the finalizer that read the checks
@@ -1506,45 +1535,35 @@ var checkReading = regexp.MustCompile(`(?s)^((?:module\..+\.)?check\.[^ .:]+): `
 // redundant. While the checks are the plan's reading too, that is what they say
 // (sameReading). Once the round filed its own, the plan's reading of every check is
 // superseded, whatever its message: a check the apply put right would still fail
-// among them. Such a line stays only where the bounds left the check's present
-// reading out, since nothing else then says it.
+// among them. Past the bounds too, where a plan line cannot be told current from
+// stale and the omitted count says what the list leaves out.
 func planLines(lines []string, c *checksView) []string {
 	if c == nil || c.At == "plan" {
 		return sameReading(lines, c)
 	}
-	listed := listedChecks(c)
 	return slices.DeleteFunc(slices.Clone(lines), func(l string) bool {
-		m := checkReading.FindStringSubmatch(l)
-		if m == nil {
-			return false
-		}
-		if m[2] != "" {
-			return true
-		}
-		o, ok := listed[m[1]]
-		cut := ok && o.MessagesOmitted > 0 && !slices.Contains(o.Messages, m[3]+m[4])
-		return !cut && (ok || c.Omitted == 0)
+		_, _, _, ok := checkLineReading(l)
+		return ok
 	})
 }
 
-// sameReading is lines without what c says of the same reading: an assert that was
-// false, or a data source that was refused, where its message is listed, and an
-// undecided assert where its check is listed unknown. Every other line stays: a
-// withheld message's, an undecided assert's of a check that failed, a check's past
-// the bounds, a passing check's warnings.
+// sameReading is lines without what c says of the same reading: a false assert or
+// condition, or a refused data source, where its message is listed, and an undecided
+// assert where its check is listed unknown. Every other line stays: a withheld
+// message's, an undecided assert's of a check that failed, a check's past the bounds,
+// a passing check's warnings.
 func sameReading(lines []string, c *checksView) []string {
 	if c == nil {
 		return lines
 	}
 	listed := listedChecks(c)
 	return slices.DeleteFunc(slices.Clone(lines), func(l string) bool {
-		m := checkReading.FindStringSubmatch(l)
-		if m == nil {
+		address, undecided, message, ok := checkLineReading(l)
+		if !ok {
 			return false
 		}
-		o, ok := listed[m[1]]
-		// One of the last two is the message, and the other empty.
-		return ok && (m[2] != "" && o.Status == "unknown" || m[2] == "" && slices.Contains(o.Messages, m[3]+m[4]))
+		o, found := listed[address]
+		return found && (undecided && o.Status == "unknown" || !undecided && o.saysMessage(message))
 	})
 }
 
