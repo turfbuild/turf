@@ -1886,16 +1886,16 @@ func TestWorkspaceShow_Drift(t *testing.T) {
 // The check fixtures are written as the server's check tool spells its result
 // (internal/tools check.go checkResult, convergence.ChecksOfStates).
 const (
-	checkFailing = `{"outcome":"evaluated","workspace_alias":"prod","evaluated":"2026-12-18T20:01:02.345Z",
-		"checks":{"passed":3,"failed":1,"errored":1,"unknown":1,"omitted":2,"not_passed":[
+	checkFailing = `{"outcome":"evaluated","workspace_alias":"prod","evaluated":"2026-12-18T20:01:02Z",
+		"checks":{"passed":3,"failed":3,"errored":1,"unknown":1,"omitted":2,"not_passed":[
 			{"address":"check.api","status":"fail","messages":["api answers 503."],"messages_omitted":1},
 			{"address":"module.db.check.backup","status":"error","messages":["no such bucket"]},
 			{"address":"check.cert","status":"unknown","reason":"reads aws_acm_certificate.web, which is not yet known"}]},
 		"uncounted":4,
-		"note":"3 check(s) on workspace prod did not pass: 1 failed. Read each one's messages, follow the operator's runbook for it, then call check with its names to verify."}`
-	checkPassing = `{"outcome":"evaluated","workspace_alias":"default","evaluated":"2026-12-18T20:01:02.345Z","checks":{"passed":2},
+		"note":"5 check(s) on workspace prod did not pass: 3 failed. Read each one's messages, follow the operator's runbook for it, then call check with its names to verify."}`
+	checkPassing = `{"outcome":"evaluated","workspace_alias":"default","evaluated":"2026-12-18T20:01:02Z","checks":{"passed":2},
 		"note":"Every check evaluated on workspace default passes (2)."}`
-	checkNoneDeclared = `{"outcome":"evaluated","workspace_alias":"default","evaluated":"1970-01-01T00:00:00Z",
+	checkNoneDeclared = `{"outcome":"evaluated","workspace_alias":"default",
 		"note":"No check was evaluated on workspace default: the configuration, as the last converged run left it, declares none."}`
 	checkHeld = `{"outcome":"held","workspace_alias":"prod","next":{"tool":"apply","args":{"convergence_id":"p-7f3a"}},
 		"note":"Convergence p-7f3a holds workspace prod, and that run evaluates the checks itself: each of its rounds carries them (rounds[].checks). Call check again once it has ended."}`
@@ -1908,7 +1908,7 @@ func TestCheck_Outcomes(t *testing.T) {
 	for _, tc := range []struct {
 		name, content, args, want string
 	}{
-		{"failing", checkFailing, `{"workspace_alias":"prod"}`, "Evaluate Checks prod · 3 passed · 1 failed · 1 unreadable · 1 unknown"},
+		{"failing", checkFailing, `{"workspace_alias":"prod"}`, "Evaluate Checks prod · 3 passed · 3 failed · 1 unreadable · 1 unknown"},
 		{"passing", checkPassing, `{}`, "Evaluate Checks default · passing · 2 passed"},
 		{"named", checkPassing, `{"names":["check.api","check.db"]}`, "Evaluate Checks default · check.api, check.db · passing · 2 passed"},
 		{"none declared", checkNoneDeclared, `{}`, "Evaluate Checks default · no checks declared"},
@@ -1936,7 +1936,7 @@ func TestCheck_ListsWhatDidNotPass(t *testing.T) {
 		"check.cert · unknown · reads aws_acm_certificate.web, which is not yet known",
 		"…(+2 more checks)",
 		"…(+4 uncounted)",
-		"evaluated 2026-12-18T20:01:02.345Z",
+		"evaluated 2026-12-18T20:01:02Z",
 	} {
 		if !strings.Contains(shown, want) {
 			t.Fatalf("turf_check missing %q:\n%s", want, shown)
