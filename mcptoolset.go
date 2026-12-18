@@ -97,6 +97,9 @@ var turfToolInfo = map[string]struct {
 	"watch": {"drift", "Watch for Drift"},
 	// drift_sources lists the sources drift's bindings name.
 	"drift_sources": {"drift", "List Drift Sources"},
+	// check evaluates a workspace's check blocks now: what a check_failed
+	// notice asks to verify, and what the checks interval does between runs.
+	"check": {"drift", "Evaluate Checks"},
 	// run — the calls that start a convergence and stop at round 1's plan gate.
 	"up":      {"run", "Up"},
 	"destroy": {"run", "Destroy"},
