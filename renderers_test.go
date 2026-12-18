@@ -1912,7 +1912,7 @@ func TestCheck_Outcomes(t *testing.T) {
 		{"passing", checkPassing, `{}`, "Evaluate Checks default · passing · 2 passed"},
 		{"named", checkPassing, `{"names":["check.api","check.db"]}`, "Evaluate Checks default · check.api, check.db · passing · 2 passed"},
 		{"none declared", checkNoneDeclared, `{}`, "Evaluate Checks default · no checks declared"},
-		{"held", checkHeld, `{"workspace_alias":"prod"}`, "Evaluate Checks prod · held · run p-7f3a evaluates them"},
+		{"held", checkHeld, `{"workspace_alias":"prod"}`, "Evaluate Checks prod · held · a run evaluates them"},
 		{"held, another note", `{"outcome":"held","workspace_alias":"prod"}`, `{}`, "prod · held · a run evaluates them"},
 		{"pending", checkPending, `{"workspace_alias":"prod"}`, "Evaluate Checks prod · pending · still evaluating in the engine"},
 	} {

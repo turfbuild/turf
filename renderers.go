@@ -3409,20 +3409,6 @@ func checkTarget(msg *types.Message, alias string) string {
 	return out
 }
 
-// heldBy is the convergence a held check names, cut from its note ("Convergence
-// p-… holds workspace …"); "" when the note does not read that way.
-func heldBy(note string) string {
-	rest, ok := strings.CutPrefix(note, "Convergence ")
-	if !ok {
-		return ""
-	}
-	id, _, ok := strings.Cut(rest, " holds workspace")
-	if !ok || strings.ContainsRune(id, ' ') {
-		return ""
-	}
-	return id
-}
-
 func renderCheck(msg *types.Message, s spinner.Spinner, ss service.SessionStateReader, width, _ int) string {
 	if running(msg) {
 		return line(msg, s, checkTarget(msg, "")+dot()+muted("evaluating…"), width)
@@ -3454,11 +3440,7 @@ func renderCheck(msg *types.Message, s spinner.Spinner, ss service.SessionStateR
 		}
 	case "held":
 		summary += dot() + bold("held", styles.TextMuted)
-		if id := heldBy(c.Note); id != "" {
-			summary += dot() + muted("run "+id+" evaluates them")
-		} else {
-			summary += dot() + muted("a run evaluates them")
-		}
+		summary += dot() + muted("a run evaluates them")
 	case "pending":
 		summary += dot() + bold("pending", styles.Warning) + dot() + muted("still evaluating in the engine")
 	case "":
