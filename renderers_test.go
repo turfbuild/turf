@@ -1901,6 +1901,9 @@ const (
 		"note":"Convergence p-7f3a holds workspace prod, and that run evaluates the checks itself: each of its rounds carries them (rounds[].checks). Call check again once it has ended."}`
 	checkPending = `{"outcome":"pending","workspace_alias":"prod",
 		"note":"The engine did not answer within 5m. The evaluation goes on in the engine: with drift detection on its results are filed. Call check again with fewer names for a quicker answer."}`
+	checkPendingWithID = `{"outcome":"pending","workspace_alias":"prod","evaluation_id":"inv_1gAe4Q4fGXAt5tgYZQf1e3eeb5OvJ2wUGL",
+		"next":{"tool":"check","args":{"workspace_alias":"prod","evaluation_id":"inv_1gAe4Q4fGXAt5tgYZQf1e3eeb5OvJ2wUGL"}},
+		"note":"The engine did not answer within 55 seconds. The evaluation goes on; call check with this evaluation_id to wait for it (kept a day by default)."}`
 	checkUndeclared = `check.nope is not a check block the configuration declares; it declares: check.api, check.cert`
 )
 
@@ -1915,6 +1918,10 @@ func TestCheck_Outcomes(t *testing.T) {
 		{"held", checkHeld, `{"workspace_alias":"prod"}`, "Evaluate Checks prod · held · a run evaluates them"},
 		{"held, another note", `{"outcome":"held","workspace_alias":"prod"}`, `{}`, "prod · held · a run evaluates them"},
 		{"pending", checkPending, `{"workspace_alias":"prod"}`, "Evaluate Checks prod · pending · still evaluating in the engine"},
+		{"pending, continuable", checkPendingWithID, `{"workspace_alias":"prod"}`,
+			"Evaluate Checks prod · pending · evaluation inv_1gAe4Q4fGXAt5tgYZQf1e3eeb5OvJ2wUGL · continue with check"},
+		{"continued, evaluated", checkPassing, `{"evaluation_id":"inv_1gAe4Q4fGXAt5tgYZQf1e3eeb5OvJ2wUGL"}`,
+			"Evaluate Checks default · passing · 2 passed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out := plainNorm(renderWithArgs("turf_check", tc.content, tc.args, hiddenState{}, 1))
