@@ -3389,7 +3389,8 @@ func renderDriftSources(msg *types.Message, s spinner.Spinner, ss service.Sessio
 // an unknown one is unknown), then when they were evaluated. A pass is counted,
 // not listed. held (a run holds the workspace and evaluates the checks itself) and
 // pending (the engine did not answer in time; the evaluation goes on there) say
-// so. The note and next are the agent's.
+// so; a pending answer with an evaluation id shows it, since check with that id
+// continues the evaluation. The note and next are the agent's.
 
 type checkView struct {
 	Outcome        string      `json:"outcome"`
@@ -3397,6 +3398,7 @@ type checkView struct {
 	Evaluated      string      `json:"evaluated,omitempty"`
 	Checks         *checksView `json:"checks,omitempty"`
 	Uncounted      int         `json:"uncounted,omitempty"`
+	EvaluationID   string      `json:"evaluation_id,omitempty"`
 	Note           string      `json:"note,omitempty"`
 }
 
@@ -3442,7 +3444,12 @@ func renderCheck(msg *types.Message, s spinner.Spinner, ss service.SessionStateR
 		summary += dot() + bold("held", styles.TextMuted)
 		summary += dot() + muted("a run evaluates them")
 	case "pending":
-		summary += dot() + bold("pending", styles.Warning) + dot() + muted("still evaluating in the engine")
+		summary += dot() + bold("pending", styles.Warning)
+		if c.EvaluationID != "" {
+			summary += dot() + muted("evaluation "+c.EvaluationID) + dot() + muted("continue with check")
+		} else {
+			summary += dot() + muted("still evaluating in the engine")
+		}
 	case "":
 	default:
 		summary += dot() + bold(c.Outcome, styles.TextMuted)
