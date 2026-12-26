@@ -119,15 +119,20 @@ There are three events. Each one is a single JSON `POST` to
 
 ## Where it goes
 
-Events go to `telemetry.turf.build`, a hostname Turf LLC controls, which Scarf operates for
-Turf LLC. Like any HTTP request, an event arrives from your network's IP address. Scarf uses
-the address to estimate the organization and the approximate location the event comes from,
-then discards it ([how](https://docs.scarf.sh/company-matching/)). For the address, Scarf is
-Turf LLC's data processor under a data processing agreement, and acts only on Turf LLC's
-instructions. Scarf's terms of use also give Scarf a license to use, and to share, the rest of
-what it receives for its own purposes, such as running and improving its services
-([section 4](https://about.scarf.sh/terms-of-use/#4-data)). Turf LLC uses events to understand
-how Turf is used, to see which installations are active, and to size commercial licenses.
+Events go to `telemetry.turf.build`, which Turf LLC runs on Amazon Web Services in the United
+States. Like any HTTP request, an event arrives from your network's IP address. Turf LLC uses the
+address to look up the country and the network it belongs to, such as an internet provider, a
+cloud or a company, and stores those with the event. It does not store the address. Turf LLC
+keeps events for 24 months, and uses them to understand how Turf is used, to see which
+installations are active, and to size commercial licenses.
+
+Turf LLC also forwards each event, with the address, to Scarf. Scarf uses the address to estimate
+the organization and the approximate location the event comes from, then discards it
+([how](https://docs.scarf.sh/company-matching/)). For the address, Scarf is Turf LLC's data
+processor under a data processing agreement, and acts only on Turf LLC's instructions. Scarf's
+terms of use also give Scarf a license to use, and to share, the rest of what it receives for its
+own purposes, such as running and improving its services
+([section 4](https://about.scarf.sh/terms-of-use/#4-data)).
 
 Terraform® is a trademark of HashiCorp. OpenTofu® is a registered trademark of LF Projects, LLC.
 Turf is not affiliated with or endorsed by either.
