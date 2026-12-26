@@ -165,7 +165,7 @@ func leaves(v, mask any, f func(leaf string, marked bool)) {
 // stands on either side; and an ordinary change, whose marks go where its values go, is
 // masked as each side's own masks have it, and moves none.
 func TestJoinMasks_RandomValues(t *testing.T) {
-	r := &randomValues{Rand: rand.New(rand.NewSource(1))}
+	r := &randomValues{Rand: rand.New(rand.NewSource(1))} //nolint:gosec // G404: test data, the same each run
 	moves := 0
 	for i := range 30_000 {
 		r.made, r.lists = 0, i%2 == 0
@@ -289,7 +289,7 @@ func listOf(elements []named, blocks bool) (list, mask any) {
 // its length; and an edit that leaves the marked elements alone, or only adds or removes
 // some, masks nothing else but a value equal to a marked one, and moves no mark.
 func TestJoinMasks_RandomLists(t *testing.T) {
-	r := &randomValues{Rand: rand.New(rand.NewSource(1))}
+	r := &randomValues{Rand: rand.New(rand.NewSource(1))} //nolint:gosec // G404: test data, the same each run
 	checked := map[string]int{}
 	for i := range 30_000 {
 		r.made = 0
