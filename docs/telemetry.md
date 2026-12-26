@@ -123,7 +123,7 @@ Events go to `telemetry.turf.build`, which Turf LLC runs on Amazon Web Services 
 States. Like any HTTP request, an event arrives from your network's IP address. Turf LLC uses the
 address to look up the country and the network it belongs to, such as an internet provider, a
 cloud or a company, and stores those with the event. It does not store the address. Turf LLC
-keeps events for 24 months, and uses them to understand how Turf is used, to see which
+keeps its copy for 24 months, and uses it to understand how Turf is used, to see which
 installations are active, and to size commercial licenses.
 
 Turf LLC also forwards each event, with the address, to Scarf. Scarf uses the address to estimate
@@ -132,7 +132,8 @@ the organization and the approximate location the event comes from, then discard
 processor under a data processing agreement, and acts only on Turf LLC's instructions. Scarf's
 terms of use also give Scarf a license to use, and to share, the rest of what it receives for its
 own purposes, such as running and improving its services
-([section 4](https://about.scarf.sh/terms-of-use/#4-data)).
+([section 4](https://about.scarf.sh/terms-of-use/#4-data)), and set no period for how long it
+keeps that.
 
 Terraform® is a trademark of HashiCorp. OpenTofu® is a registered trademark of LF Projects, LLC.
 Turf is not affiliated with or endorsed by either.
