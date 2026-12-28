@@ -381,19 +381,33 @@ func section(label string) string { return muted(label + ":") }
 const maxDiffLines = 60
 
 func attrDiff(before, after map[string]any, beforeMask, afterMask any, indent string) []string {
+	return attrDiffNoted(before, after, beforeMask, afterMask, sensitivityMoves(before, after, beforeMask, afterMask, nil), indent)
+}
+
+// attrDiffNoted is attrDiff for a change whose moves of sensitivity are already known:
+// the server's own account of them, which can say that a value it withheld is unchanged.
+func attrDiffNoted(before, after map[string]any, beforeMask, afterMask any, moves []sensitivityMove, indent string) []string {
+	movesOf := map[string][]sensitivityMove{}
+	for _, m := range moves {
+		if len(m.Path) == 0 {
+			// The object is marked as a whole: there is no attribute of it to print.
+			return []string{indent + bold("~", styles.Accent) + " " + colored(sensitiveLeaf, styles.Accent) + m.note()}
+		}
+		if k, ok := m.Path[0].(string); ok {
+			movesOf[k] = append(movesOf[k], m)
+		}
+	}
 	keys := unionKeys(before, after)
 	sort.Strings(keys)
 	// First pass: keep only keys that actually change, so the = alignment is computed
 	// over exactly the rendered rows (not the skipped, unchanged attrs). A redacted
 	// sensitive attribute is identical on both sides (the same sentinel string), so it
-	// drops out here — we genuinely cannot tell whether it changed.
+	// drops out here, since we genuinely cannot tell whether it changed, unless its
+	// sensitivity itself is what changes.
 	changed := make([]string, 0, len(keys))
 	for _, k := range keys {
-		bv, bok := before[k]
-		av, aok := after[k]
-		bNil := !bok || bv == nil
-		aNil := !aok || av == nil
-		if (bNil && aNil) || (!bNil && !aNil && jsonEqual(bv, av)) {
+		bv, av := before[k], after[k]
+		if len(movesOf[k]) == 0 && (bv == nil && av == nil || bv != nil && av != nil && jsonEqual(bv, av)) {
 			continue
 		}
 		changed = append(changed, k)
@@ -405,38 +419,49 @@ func attrDiff(before, after map[string]any, beforeMask, afterMask any, indent st
 			out = append(out, indent+muted(fmt.Sprintf("…(+%d more attrs)", len(changed)-i)))
 			break
 		}
-		bv, bok := before[k]
-		av, aok := after[k]
-		bm, am := maskKey(beforeMask, k), maskKey(afterMask, k)
-		bNil := !bok || bv == nil
-		aNil := !aok || av == nil
+		bv, av := before[k], after[k]
+		// What either side calls sensitive is printed on neither. Where the two
+		// disagree the values may well be the same one.
+		bm, am := joinMasks(bv, av, maskKey(beforeMask, k), maskKey(afterMask, k))
 		head := muted(padRight(k, w) + " = ")
+		inside := movesOf[k]
+		if len(inside) == 1 && len(inside[0].Path) == 1 && maskSensitive(am) {
+			// The attribute as a whole becomes sensitive, or stops being so.
+			out = append(out, indent+bold("~", styles.Accent)+" "+head+colored(sensitiveLeaf, styles.Accent)+inside[0].note())
+			continue
+		}
 		switch {
-		case bNil:
+		case len(inside) > 0 && jsonEqual(bv, av):
+			// Nothing in the collection changes but the sensitivity of parts of it,
+			// which the lines below name.
+		case bv == nil:
 			// A create: the whole subtree is new, so every line carries a + marker.
 			out = append(out, renderValue(bold("+", styles.Success), head, av, am, indent, styles.Success)...)
-		case aNil:
+		case av == nil:
 			// A destroy: the whole subtree is gone, so every line carries a - marker.
 			out = append(out, renderValue(bold("-", styles.Error), head, bv, bm, indent, styles.Error)...)
-		case maskSensitive(bm) && maskSensitive(am):
-			// Both halves are sensitive, so neither can be printed — but the equality pass
-			// above kept the key, so we are looking at two different values and the change
-			// is real. Only reachable under show_sensitive: redacted, the two sides are the
-			// same sentinel and drop out above. Rendered as an ordinary scalar change with
-			// both halves masked, so it reads like every other row. The branch sits ahead of
-			// the scalar check so a revealed *collection* takes this shape too, rather than
-			// falling through and losing the arrow.
-			out = append(out, indent+bold("~", styles.Accent)+" "+head+muted(sensitiveLeaf)+muted(" → ")+colored(sensitiveLeaf, styles.Accent))
-		case isScalar(bv) && isScalar(av):
-			// A scalar change reads best inline as old → new. At most one side is sensitive
-			// here (both is the case above), so this also covers sensitivity being newly
-			// applied or dropped: "old" → (sensitive).
+		case maskSensitive(am), isScalar(bv) && isScalar(av):
+			// A scalar change reads best inline as old → new. A sensitive one takes the
+			// same shape with neither half printed: the equality pass above kept the
+			// key, so these are two different values and the change is real. That is
+			// only reachable where the values came in the clear, under show_sensitive:
+			// redacted, the two sides are the same sentinel and drop out above. A
+			// sensitive *collection* reads so too, rather than expanding and losing
+			// the arrow.
 			out = append(out, indent+bold("~", styles.Accent)+" "+head+muted(maskedVal(bv, bm))+muted(" → ")+colored(maskedVal(av, am), styles.Accent))
 		default:
 			// A collection changed: mark the header and expand the new value. A full
 			// per-line recursive sub-diff (mixed +/-/~ inside the block) is a deliberate
 			// non-goal; showing the new value already avoids the raw-JSON dump.
 			out = append(out, renderValue("", bold("~", styles.Accent)+" "+head, av, am, indent, styles.Accent)...)
+		}
+		for _, m := range inside {
+			where := pathString(m.Path)
+			if len(m.Path) == 1 {
+				// A list whose length changes: the move is of something in its elements.
+				where += "[*]"
+			}
+			out = append(out, indent+bold("~", styles.Accent)+" "+muted(where+" = ")+colored(sensitiveLeaf, styles.Accent)+m.note())
 		}
 	}
 	return out
@@ -962,20 +987,23 @@ func planfileFactLine(p planfileFactView) string {
 // serves the document, its digest (the approval), and the counts OpenTofu's plan summary prints. A
 // replace is counted inside both Add and Destroy, as Terraform counts it.
 type vendedPlanView struct {
-	URI         string           `json:"uri"`
-	Digest      string           `json:"digest"`
-	Add         int              `json:"add"`
-	Change      int              `json:"change"`
-	Destroy     int              `json:"destroy"`
-	Replace     int              `json:"replace,omitempty"`
-	Import      int              `json:"import,omitempty"`
-	Forget      int              `json:"forget,omitempty"`
-	Read        int              `json:"read,omitempty"`
-	Deferred    int              `json:"deferred,omitempty"`
-	Drift       int              `json:"drift,omitempty"`
-	Outputs     int              `json:"outputs,omitempty"`
-	Invocations []invocationView `json:"invocations,omitempty"`
-	Errored     bool             `json:"errored,omitempty"`
+	URI    string `json:"uri"`
+	Digest string `json:"digest"`
+	Add    int    `json:"add"`
+	Change int    `json:"change"`
+	// SensitivityOnly counts the updates in Change that change what is sensitive and
+	// no value. Absent where there are none.
+	SensitivityOnly int              `json:"sensitivity_only,omitempty"`
+	Destroy         int              `json:"destroy"`
+	Replace         int              `json:"replace,omitempty"`
+	Import          int              `json:"import,omitempty"`
+	Forget          int              `json:"forget,omitempty"`
+	Read            int              `json:"read,omitempty"`
+	Deferred        int              `json:"deferred,omitempty"`
+	Drift           int              `json:"drift,omitempty"`
+	Outputs         int              `json:"outputs,omitempty"`
+	Invocations     []invocationView `json:"invocations,omitempty"`
+	Errored         bool             `json:"errored,omitempty"`
 }
 
 // invocationView is one action invocation a plan schedules. Caller and Event are
@@ -1626,6 +1654,9 @@ func planCountsTally(p vendedPlanView) string {
 		buckets = append(buckets, bold(fmt.Sprintf("-%d", p.Destroy), styles.Error))
 	}
 	out := strings.Join(buckets, " ")
+	if p.SensitivityOnly > 0 {
+		out = appendDot(out, muted(fmt.Sprintf("%d sensitivity only", p.SensitivityOnly)))
+	}
 	if p.Replace > 0 {
 		out = appendDot(out, colored(fmt.Sprintf("%d replaced", p.Replace), styles.Warning))
 	}
@@ -1848,6 +1879,29 @@ type changeView struct {
 	AfterSensitive  any                `json:"after_sensitive,omitempty"`
 	ReplacePaths    [][]any            `json:"replace_paths,omitempty"`
 	Importing       *importingInfoView `json:"importing,omitempty"`
+	// SensitivityChanges and SensitivityOnly are the server's account of a change of
+	// what is sensitive: each path it moves, and whether the update does nothing else.
+	// A document read with show_sensitive has neither.
+	SensitivityChanges []sensitivityMove `json:"sensitivity_changes,omitempty"`
+	SensitivityOnly    bool              `json:"sensitivity_only,omitempty"`
+}
+
+// moves is the change's moves of sensitivity: the document's account, or what its masks
+// say. after is the change's After with its unknowns overlaid.
+func (ch changeView) moves(after any) []sensitivityMove {
+	if len(ch.SensitivityChanges) > 0 {
+		return ch.SensitivityChanges
+	}
+	return sensitivityMoves(ch.Before, after, ch.BeforeSensitive, ch.AfterSensitive, nil)
+}
+
+// sensitivityOnly reports whether an update changes what is sensitive and no value.
+func (ch changeView) sensitivityOnly() bool {
+	if len(ch.SensitivityChanges) > 0 {
+		return ch.SensitivityOnly
+	}
+	after := withUnknowns(ch.After, ch.AfterUnknown)
+	return !withheld(ch.Before) && !withheld(after) && jsonEqual(ch.Before, after) && len(ch.moves(after)) > 0
 }
 
 type deferredChangeView struct {
@@ -1939,6 +1993,9 @@ func summarizePlanDoc(v showView) vendedPlanView {
 			p.Add++
 		case "update":
 			p.Change++
+			if rc.Change.sensitivityOnly() && rc.Change.Importing == nil && (rc.PreviousAddress == "" || rc.PreviousAddress == rc.Address) {
+				p.SensitivityOnly++
+			}
 		case "delete":
 			p.Destroy++
 		case "delete,create", "create,delete":
@@ -2096,7 +2153,7 @@ func resourceChangeDiff(ch changeView, indent string) []string {
 		return []string{indent + muted("(known after apply)")}
 	}
 	after, _ := overlaid.(map[string]any)
-	return attrDiff(before, after, ch.BeforeSensitive, ch.AfterSensitive, indent)
+	return attrDiffNoted(before, after, ch.BeforeSensitive, ch.AfterSensitive, ch.moves(overlaid), indent)
 }
 
 // outputChangeLines renders the plan's output changes as one aligned diff: each
@@ -2105,6 +2162,7 @@ func resourceChangeDiff(ch changeView, indent string) []string {
 func outputChangeLines(changes map[string]changeView) []string {
 	before, after := map[string]any{}, map[string]any{}
 	beforeMask, afterMask := map[string]any{}, map[string]any{}
+	var moves []sensitivityMove
 	for name, oc := range changes {
 		if strings.Join(oc.Actions, ",") == "no-op" {
 			continue
@@ -2113,35 +2171,44 @@ func outputChangeLines(changes map[string]changeView) []string {
 		after[name] = withUnknowns(oc.After, oc.AfterUnknown)
 		beforeMask[name] = oc.BeforeSensitive
 		afterMask[name] = oc.AfterSensitive
+		for _, m := range oc.moves(after[name]) {
+			m.Path = append([]any{name}, m.Path...)
+			moves = append(moves, m)
+		}
 	}
 	if len(after) == 0 {
 		return nil
 	}
-	return attrDiff(before, after, beforeMask, afterMask, "  ")
+	return attrDiffNoted(before, after, beforeMask, afterMask, moves, "  ")
 }
 
-// replacePaths renders a change's replace_paths — each a list of steps, attribute
-// names and element keys — as "a.b, c[0]".
+// replacePaths renders a change's replace_paths as "a.b, c[0]".
 func replacePaths(paths [][]any) string {
 	var out []string
 	for _, p := range paths {
-		var b strings.Builder
-		for _, step := range p {
-			switch x := step.(type) {
-			case string:
-				if b.Len() > 0 {
-					b.WriteByte('.')
-				}
-				b.WriteString(x)
-			case float64:
-				fmt.Fprintf(&b, "[%s]", strconv.FormatFloat(x, 'f', -1, 64))
-			}
-		}
-		if b.Len() > 0 {
-			out = append(out, b.String())
+		if words := pathString(p); words != "" {
+			out = append(out, words)
 		}
 	}
 	return strings.Join(out, ", ")
+}
+
+// pathString renders a plan document's path, a list of steps, attribute names and
+// element keys, as "a.b[0]".
+func pathString(path []any) string {
+	var b strings.Builder
+	for _, step := range path {
+		switch x := step.(type) {
+		case string:
+			if b.Len() > 0 {
+				b.WriteByte('.')
+			}
+			b.WriteString(x)
+		case float64:
+			fmt.Fprintf(&b, "[%s]", strconv.FormatFloat(x, 'f', -1, 64))
+		}
+	}
+	return b.String()
 }
 
 // renderStateDoc renders a state document: a resource count and, expanded, each

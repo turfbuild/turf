@@ -400,14 +400,15 @@ func TestAttrDiff_MaskRedactsRevealedValues(t *testing.T) {
 		t.Fatalf("destroy diff missing masked scalar:\n%s", destroy)
 	}
 
-	// Sensitivity newly applied to an attribute that was in the clear: at most one side
-	// is masked, so this stays the ordinary inline old → new.
+	// Sensitivity newly applied to an attribute that was in the clear: the row says so,
+	// and prints neither side.
 	added := plainNorm(strings.Join(attrDiff(
 		map[string]any{"pw": "old"}, map[string]any{"pw": secret},
 		nil, map[string]any{"pw": true}, ""), "\n"))
 	secretAbsent(t, added, secret, "newly-sensitive diff")
-	if !strings.Contains(added, `~ pw = "old" → (sensitive value)`) {
-		t.Fatalf("newly-sensitive attr should read old → (sensitive value): %q", added)
+	secretAbsent(t, added, "old", "newly-sensitive diff")
+	if want := "~ pw = (sensitive value) # will be marked as sensitive"; added != want {
+		t.Fatalf("newly-sensitive attr reads %q; want %q", added, want)
 	}
 
 	// A changed collection expands the new value, and the mask still bites inside it.
@@ -484,6 +485,129 @@ func TestAttrDiff_MaskedChange(t *testing.T) {
 	secretAbsent(t, coll, "old-secret", "masked collection change")
 	if !strings.Contains(coll, "~ pw = (sensitive value) → (sensitive value)") {
 		t.Fatalf("a masked collection change should take the same shape: %q", coll)
+	}
+}
+
+// oneLine is rendered output with its styling gone and every run of space, line breaks
+// included, a single one.
+func oneLine(s string) string { return strings.Join(strings.Fields(plainNorm(s)), " ") }
+
+// TestShow_SensitivityChanges: a change of what is sensitive reads as one placeholder and
+// a note, never a value from either side, whether the document says what moves or its
+// masks alone do, and whether both sides are withheld, one is, or none (show_sensitive).
+func TestShow_SensitivityChanges(t *testing.T) {
+	const w = `"__cty_sensitive__"`
+	cases := []struct {
+		name, change string
+		// want is the change's rows below its header, one string a line.
+		want    []string
+		compact string
+	}{
+		{"becomes sensitive", `"before": {"pw": ` + w + `, "n": 1}, "after": {"pw": ` + w + `, "n": 1}, "before_sensitive": {}, "after_sensitive": {"pw": true},
+			"sensitivity_changes": [{"path": ["pw"], "will_be_sensitive": true, "value_unchanged": true}], "sensitivity_only": true`,
+			[]string{"~ pw = (sensitive value) # will be marked as sensitive; its value is unchanged"}, "~1 · 1 sensitivity only"},
+		{"stops being sensitive", `"before": {"pw": ` + w + `}, "after": {"pw": ` + w + `}, "before_sensitive": {"pw": true}, "after_sensitive": {},
+			"sensitivity_changes": [{"path": ["pw"], "will_be_sensitive": false, "value_unchanged": true}], "sensitivity_only": true`,
+			[]string{"~ pw = (sensitive value) # will no longer be marked as sensitive; its value is unchanged"}, "~1 · 1 sensitivity only"},
+		{"becomes sensitive with a new value, beside an ordinary change", `"before": {"pw": ` + w + `, "n": 1}, "after": {"pw": ` + w + `, "n": 2},
+			"before_sensitive": {}, "after_sensitive": {"pw": true},
+			"sensitivity_changes": [{"path": ["pw"], "will_be_sensitive": true, "value_unchanged": false}]`,
+			[]string{"~ n = 1 → 2", "~ pw = (sensitive value) # will be marked as sensitive"}, "~1"},
+		{"a key of a map", `"before": {"tags": {"a": "plain", "k": ` + w + `}}, "after": {"tags": {"a": "plain", "k": ` + w + `}},
+			"before_sensitive": {}, "after_sensitive": {"tags": {"k": true}},
+			"sensitivity_changes": [{"path": ["tags", "k"], "will_be_sensitive": true, "value_unchanged": true}], "sensitivity_only": true`,
+			[]string{"~ tags.k = (sensitive value) # will be marked as sensitive; its value is unchanged"}, "~1 · 1 sensitivity only"},
+		{"the whole object", `"before": ` + w + `, "after": ` + w + `, "before_sensitive": false, "after_sensitive": true,
+			"sensitivity_changes": [{"path": [], "will_be_sensitive": true, "value_unchanged": true}], "sensitivity_only": true`,
+			[]string{"~ (sensitive value) # will be marked as sensitive; its value is unchanged"}, "~1 · 1 sensitivity only"},
+
+		{"one side withheld: becomes sensitive", `"before": {"pw": "hunter2"}, "after": {"pw": ` + w + `}, "before_sensitive": {}, "after_sensitive": {"pw": true}`,
+			[]string{"~ pw = (sensitive value) # will be marked as sensitive"}, "~1"},
+		{"one side withheld: stops being sensitive", `"before": {"pw": ` + w + `}, "after": {"pw": "hunter2"}, "before_sensitive": {"pw": true}, "after_sensitive": {}`,
+			[]string{"~ pw = (sensitive value) # will no longer be marked as sensitive"}, "~1"},
+		{"one side withheld: a key of a map that changes too", `"before": {"tags": {"a": "x", "k": ` + w + `}}, "after": {"tags": {"a": "y", "k": "hunter2"}},
+			"before_sensitive": {"tags": {"k": true}}, "after_sensitive": {}`,
+			[]string{"~ tags = {", `a = "y"`, "k = (sensitive value)", "}", "~ tags.k = (sensitive value) # will no longer be marked as sensitive"}, "~1"},
+
+		{"both sides withheld, no account: a map no longer marked", `"before": {"tags": {"k": ` + w + `}}, "after": {"tags": {"k": ` + w + `}}, "before_sensitive": {"tags": true}, "after_sensitive": {}`,
+			[]string{"~ tags = (sensitive value) # will no longer be marked as sensitive"}, "~1"},
+		{"in the clear: becomes sensitive", `"before": {"pw": "hunter2"}, "after": {"pw": "hunter2"}, "before_sensitive": {}, "after_sensitive": {"pw": true}`,
+			[]string{"~ pw = (sensitive value) # will be marked as sensitive; its value is unchanged"}, "~1 · 1 sensitivity only"},
+		{"in the clear: a value not known until apply", `"before": {"pw": "hunter2"}, "after": {}, "after_unknown": {"pw": true}, "before_sensitive": {}, "after_sensitive": {"pw": true}`,
+			[]string{"~ pw = (sensitive value) → (sensitive value)"}, "~1"},
+		{"in the clear: a map marked whole where one key was", `"before": {"tags": {"a": "hunter2", "k": "hunter2"}}, "after": {"tags": {"a": "hunter2", "k": "hunter2"}},
+			"before_sensitive": {"tags": {"k": true}}, "after_sensitive": {"tags": true}`,
+			[]string{"~ tags = (sensitive value) # will be marked as sensitive; its value is unchanged"}, "~1 · 1 sensitivity only"},
+		{"in the clear: a list that lost an element and its marks", `"before": {"args": ["x", "hunter2"]}, "after": {"args": ["hunter2"]},
+			"before_sensitive": {"args": [false, true]}, "after_sensitive": {}`,
+			[]string{"~ args = [(sensitive value)]", "~ args[*] = (sensitive value) # will no longer be marked as sensitive"}, "~1"},
+		{"in the clear: one more block, no longer marked", `"before": {"user": [{"name": "ann", "pw": "hunter2"}]}, "after": {"user": [{"name": "bob", "pw": "x"}, {"name": "ann", "pw": "hunter2"}]},
+			"before_sensitive": {"user": [{"pw": true}]}, "after_sensitive": {"user": [{}, {}]}`,
+			[]string{"~ user = [", "{", `name = "bob"`, "pw = (sensitive value)", "},", "{", `name = "ann"`, "pw = (sensitive value)", "},", "]",
+				"~ user[*] = (sensitive value) # will no longer be marked as sensitive"}, "~1"},
+		{"in the clear: a map that becomes a string", `"before": {"v": {"k": "hunter2"}}, "after": {"v": "hunter2"}, "before_sensitive": {"v": {"k": true}}, "after_sensitive": {}`,
+			[]string{"~ v = (sensitive value) # will no longer be marked as sensitive"}, "~1"},
+		{"in the clear: a map marked in part that becomes a string marked whole", `"before": {"v": {"k": "hunter2"}}, "after": {"v": "hunter2"}, "before_sensitive": {"v": {"k": true}}, "after_sensitive": {"v": true}`,
+			[]string{"~ v = (sensitive value) → (sensitive value)"}, "~1"},
+		{"in the clear: two shapes, each marked in part", `"before": {"v": {"k": "hunter2"}}, "after": {"v": ["hunter2", "x"]}, "before_sensitive": {"v": {"k": true}}, "after_sensitive": {"v": [false, true]}`,
+			[]string{"~ v = (sensitive value) → (sensitive value)"}, "~1"},
+		{"in the clear: the same marks, the plain element changed", `"before": {"args": ["small", "hunter2"]}, "after": {"args": ["large", "hunter2"]}, "before_sensitive": {"args": [false, true]}, "after_sensitive": {"args": [false, true]}`,
+			[]string{`~ args = ["large", (sensitive value)]`}, "~1"},
+		{"in the clear: an element added beside a sensitive one", `"before": {"env": [{"name": "A", "value": "plainA"}, {"name": "P", "value": "hunter2"}]}, "after": {"env": [{"name": "A", "value": "plainA"}, {"name": "B", "value": "plainB"}, {"name": "P", "value": "hunter2"}]},
+			"before_sensitive": {"env": [{}, {"value": true}]}, "after_sensitive": {"env": [{}, {}, {"value": true}]}`,
+			[]string{"~ env = [", "{", `name = "A"`, `value = "plainA"`, "},", "{", `name = "B"`, `value = "plainB"`, "},", "{", `name = "P"`, "value = (sensitive value)", "},", "]"}, "~1"},
+		{"in the clear: an element removed beside a sensitive one", `"before": {"args": ["x", "y", "hunter2"]}, "after": {"args": ["x", "hunter2"]}, "before_sensitive": {"args": [false, false, true]}, "after_sensitive": {"args": [false, true]}`,
+			[]string{`~ args = ["x", (sensitive value)]`}, "~1"},
+		{"in the clear: the sensitive element in another place", `"before": {"args": ["hunter2", "b"]}, "after": {"args": ["c", "hunter2"]}, "before_sensitive": {"args": [true, false]}, "after_sensitive": {"args": [true, false]}`,
+			[]string{"~ args = [(sensitive value), (sensitive value)]"}, "~1"},
+		{"in the clear: a mark at another index of a list", `"before": {"args": ["hunter2", "x"]}, "after": {"args": ["hunter2", "y"]}, "before_sensitive": {"args": [true]}, "after_sensitive": {}`,
+			[]string{`~ args = [(sensitive value), "y"]`, "~ args[0] = (sensitive value) # will no longer be marked as sensitive; its value is unchanged"}, "~1"},
+		{"in the clear: a mark over no value", `"before": {"pw": null}, "after": {"pw": null}, "before_sensitive": {}, "after_sensitive": {"pw": true}`,
+			[]string{"~ pw = (sensitive value) # will be marked as sensitive"}, "~1 · 1 sensitivity only"},
+		{"in the clear, and the document says more than the mark changes", `"before": {"pw": "hunter2"}, "after": {"pw": "hunter2"}, "before_sensitive": {}, "after_sensitive": {"pw": true},
+			"sensitivity_changes": [{"path": ["pw"], "will_be_sensitive": true, "value_unchanged": true}]`,
+			[]string{"~ pw = (sensitive value) # will be marked as sensitive; its value is unchanged"}, "~1"},
+		{"in the clear: the same marks, one more block", `"before": {"user": [{"name": "ann", "pw": "hunter2"}]}, "after": {"user": [{"name": "ann", "pw": "hunter2"}, {"name": "bob", "pw": "hunter2"}]},
+			"before_sensitive": {"user": [{"pw": true}]}, "after_sensitive": {"user": [{"pw": true}, {"pw": true}]}`,
+			[]string{"~ user = [", "{", `name = "ann"`, "pw = (sensitive value)", "},", "{", `name = "bob"`, "pw = (sensitive value)", "},", "]"}, "~1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := `{"planned_values": {}, "resource_changes": [{"address": "t.x", "change": {"actions": ["update"], ` + tc.change + `}}]}`
+			shown := renderFor("turf_show", doc, service.StaticSessionState{})
+			secretAbsent(t, shown, "hunter2", "show")
+			norm := oneLine(shown)
+			if want := oneLine("~ t.x " + strings.Join(tc.want, " ")); !strings.HasSuffix(norm, want) {
+				t.Errorf("the change reads\n%s\nwant it to end\n%s", norm, want)
+			}
+			if compact := oneLine(renderFor("turf_show", doc, hiddenState{})); !strings.HasSuffix(compact, " · "+tc.compact) {
+				t.Errorf("the line reads %q; want it to end %q", compact, tc.compact)
+			}
+		})
+	}
+}
+
+// TestShow_SensitivityOfAnOutput: an output's row says it as an attribute's does.
+func TestShow_SensitivityOfAnOutput(t *testing.T) {
+	for name, change := range map[string]string{
+		"with the server's account": `"before": "__cty_sensitive__", "after": "__cty_sensitive__", "before_sensitive": false, "after_sensitive": true,
+			"sensitivity_changes": [{"path": [], "will_be_sensitive": true, "value_unchanged": true}], "sensitivity_only": true`,
+		"in the clear": `"before": "hunter2", "after": "hunter2", "before_sensitive": false, "after_sensitive": true`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			shown := renderFor("turf_show", `{"planned_values": {}, "output_changes": {"conn": {"actions": ["update"], `+change+`}}}`, service.StaticSessionState{})
+			secretAbsent(t, shown, "hunter2", "show")
+			if want := "outputs: ~ conn = (sensitive value) # will be marked as sensitive; its value is unchanged"; !strings.HasSuffix(oneLine(shown), want) {
+				t.Errorf("the outputs read %q; want them to end %q", oneLine(shown), want)
+			}
+		})
+	}
+}
+
+// TestPlanTally_SensitivityOnly: the plan a run vends counts the same updates.
+func TestPlanTally_SensitivityOnly(t *testing.T) {
+	if got, want := plainNorm(planCountsTally(vendedPlanView{Change: 3, SensitivityOnly: 2})), "~3 · 2 sensitivity only"; got != want {
+		t.Errorf("the tally reads %q; want %q", got, want)
 	}
 }
 
@@ -2606,5 +2730,27 @@ func TestStateList_ProviderKey(t *testing.T) {
 	plainRow := plainNorm(renderFor("turf_state_list", `{"resources":[{"address":"aws_instance.web","mode":"managed","type":"aws_instance","provider_alias":"west"}]}`, service.StaticSessionState{}))
 	if strings.Contains(plainRow, "provider") {
 		t.Errorf("state_list names a provider for a resource with no provider_key:\n%s", plainRow)
+	}
+}
+
+// TestSummarizePlanDoc_SensitivityOnly: an import or a move beside it is something else
+// the update does.
+func TestSummarizePlanDoc_SensitivityOnly(t *testing.T) {
+	for name, tc := range map[string]struct {
+		row, change string
+		want        int
+	}{
+		"alone":     {"", "", 1},
+		"an import": {"", `"importing": {"id": "i-1"},`, 0},
+		"a move":    {`"previous_address": "t.old",`, "", 0},
+	} {
+		var v showView
+		if err := json.Unmarshal([]byte(`{"resource_changes": [{"address": "t.x", `+tc.row+` "change": {"actions": ["update"], `+tc.change+`
+			"before": {"pw": "x"}, "after": {"pw": "x"}, "before_sensitive": {}, "after_sensitive": {"pw": true}}}]}`), &v); err != nil {
+			t.Fatal(err)
+		}
+		if got := summarizePlanDoc(v).SensitivityOnly; got != tc.want {
+			t.Errorf("%s: %d sensitivity-only update(s); want %d", name, got, tc.want)
+		}
 	}
 }
