@@ -872,7 +872,7 @@ func planRowAddr(address, deposedKey string) string {
 //
 // The result carries counts, not resource changes: the per-resource plan is the
 // round's plan resource (plan.uri), which the timeline does not read. show reads
-// that document and renders its rows.
+// that document and renders its rows. An apply's progress is by address.
 //
 // A convergence that ended any way but converged (failed, stalled, exhausted,
 // declined, stale, cancelled, error, detached) arrives as an MCP error that still carries
@@ -890,10 +890,10 @@ type convergenceView struct {
 	Kind string `json:"kind"`
 	// Outcome is awaiting_plan (a round waits at its plan gate for turf_plan),
 	// awaiting_approval or awaiting_actions while paused; planning or applying when
-	// the call returned at the server's deadline with the convergence still running;
-	// otherwise how it ended (converged, stalled, exhausted, failed, declined, stale,
-	// cancelled, error, detached). A cancel of a convergence nobody follows reports
-	// the driver's word.
+	// the call returned with the convergence still running (at the server's deadline,
+	// or in an apply sooner, with what landed); otherwise how it ended (converged,
+	// stalled, exhausted, failed, declined, stale, cancelled, error, detached). A
+	// cancel of a convergence nobody follows reports the driver's word.
 	Outcome string `json:"outcome"`
 	// Round is the round at the gate, or the one running; Plan and ExpiresAt are
 	// set at an approval point. Planfile is set on a planned ending (a start verb
@@ -912,17 +912,37 @@ type convergenceView struct {
 	// ActionRequests are the turf actions waiting on the agent at awaiting_actions,
 	// which its next apply answers by key; Refused names the answers an apply sent
 	// that were not taken, each request still open.
-	ActionRequests []actionRequestView     `json:"action_requests,omitempty"`
-	Refused        map[string]string       `json:"refused,omitempty"`
-	Rounds         []roundView             `json:"rounds"`
-	Outputs        *convergenceOutputsView `json:"outputs,omitempty"`
-	Error          string                  `json:"error,omitempty"`
+	ActionRequests []actionRequestView `json:"action_requests,omitempty"`
+	Refused        map[string]string   `json:"refused,omitempty"`
+	// Progress is how a round's apply is going, or in the first result after it, how
+	// it went (1.8). Rounds counts it too, live.
+	Progress *progressView           `json:"progress,omitempty"`
+	Rounds   []roundView             `json:"rounds"`
+	Outputs  *convergenceOutputsView `json:"outputs,omitempty"`
+	Error    string                  `json:"error,omitempty"`
 	// ConsoleURL is the round's page in the Turf console (the workspace's once
 	// the convergence is over), when the server knows a console: the one link
 	// in the result that is the reader's, so the expansion shows it first.
 	ConsoleURL string `json:"console_url,omitempty"`
 	// The result's note and next are not read: they are the server's guidance
 	// to the agent (what to call next, and with what), not the user's to read.
+}
+
+// progressView is a round's apply by address, a replacement being one and an action
+// counted in Done and Total alone. Landed is what finished since the last result: each
+// address is in one result, so printing it repeats nothing. Running and Failed are as
+// they stand. The server names some of each list and counts the rest.
+type progressView struct {
+	Round          int      `json:"round"`
+	Done           int      `json:"done"`
+	Total          int      `json:"total"`
+	Landed         []string `json:"landed,omitempty"`
+	LandedOmitted  int      `json:"landed_omitted,omitempty"`
+	Running        []string `json:"running,omitempty"`
+	RunningOmitted int      `json:"running_omitted,omitempty"`
+	Failed         []string `json:"failed,omitempty"`
+	FailedOmitted  int      `json:"failed_omitted,omitempty"`
+	Skipped        int      `json:"skipped,omitempty"`
 }
 
 // planfileView is a planfile as a planned result names it: its ref (the planned
@@ -1038,21 +1058,18 @@ type actionRequestView struct {
 // cancelled or error), how its plan was approved (asked, auto, unneeded), and what
 // its apply did.
 type roundView struct {
-	Round     int    `json:"round"`
-	Status    string `json:"status"`
-	Approval  string `json:"approval,omitempty"`
-	Planned   int    `json:"planned"`
-	Deferred  int    `json:"deferred"`
-	Applied   int    `json:"applied"`
-	Drift     int    `json:"drift,omitempty"`
-	Failed    int    `json:"failed,omitempty"`
-	Skipped   int    `json:"skipped,omitempty"`
-	Cancelled int    `json:"cancelled,omitempty"`
-	Invoked   int    `json:"invoked,omitempty"`
-	Failures  []struct {
-		Address string `json:"address"`
-		Error   string `json:"error"`
-	} `json:"failures,omitempty"`
+	Round     int                `json:"round"`
+	Status    string             `json:"status"`
+	Approval  string             `json:"approval,omitempty"`
+	Planned   int                `json:"planned"`
+	Deferred  int                `json:"deferred"`
+	Applied   int                `json:"applied"`
+	Drift     int                `json:"drift,omitempty"`
+	Failed    int                `json:"failed,omitempty"`
+	Skipped   int                `json:"skipped,omitempty"`
+	Cancelled int                `json:"cancelled,omitempty"`
+	Invoked   int                `json:"invoked,omitempty"`
+	Failures  []roundFailureView `json:"failures,omitempty"`
 	// Actions are the invocations that did not simply succeed (a plain success is
 	// only counted, in Invoked); ActionsOmitted counts the ones past the engine's
 	// bound.
@@ -1073,6 +1090,13 @@ type roundView struct {
 	// is why its approved plan was never applied (the convergence ends stale).
 	StaleReason string `json:"stale_reason,omitempty"`
 	Error       string `json:"error,omitempty"`
+
+	progress *progressView // the result's, on the round it is of
+}
+
+type roundFailureView struct {
+	Address string `json:"address"`
+	Error   string `json:"error"`
 }
 
 // checksView is a round's check results: the counts, and the objects that did not
@@ -1203,7 +1227,7 @@ func convergenceSummary(msg *types.Message, c convergenceView) string {
 		if c.Cancelling {
 			summary = appendDot(summary, muted("cancelling"))
 		}
-		return summary + refusedSegment(c)
+		return summary + progressSegment(c) + refusedSegment(c)
 	case "awaiting_approval":
 		if c.Round > 0 {
 			summary = appendDot(summary, muted(fmt.Sprintf("round %d", c.Round)))
@@ -1217,7 +1241,7 @@ func convergenceSummary(msg *types.Message, c convergenceView) string {
 			summary = appendDot(summary, muted(fmt.Sprintf("round %d", c.Round)))
 		}
 		summary = appendDot(summary, bold(fmt.Sprintf("awaiting %d action(s)", len(c.ActionRequests)), styles.Warning))
-		return summary + refusedSegment(c)
+		return summary + progressSegment(c) + refusedSegment(c)
 	}
 	// Past the gates and the running stages named above, the result's own
 	// word on whether the convergence ended decides the shape: a stage this
@@ -1267,6 +1291,55 @@ func convergenceSummary(msg *types.Message, c convergenceView) string {
 		summary += dot() + styles.ErrorStyle.Render(fmt.Sprintf("%d failed", t.failed))
 	}
 	return summary + refusedSegment(c)
+}
+
+// progressSegment counts how far the round at hand's apply is.
+func progressSegment(c convergenceView) string {
+	p := c.Progress
+	if p == nil || p.Round != c.Round {
+		return ""
+	}
+	out := dot() + muted(fmt.Sprintf("%d of %d done", p.Done, p.Total))
+	if n := len(p.Failed) + p.FailedOmitted; n > 0 {
+		out += dot() + styles.ErrorStyle.Render(fmt.Sprintf("%d failed", n))
+	}
+	if p.Skipped > 0 {
+		out += dot() + muted(fmt.Sprintf("%d skipped", p.Skipped))
+	}
+	return out
+}
+
+// progressLines names what landed since the last result, what is running, and what
+// failed and is not already printed with its message.
+func progressLines(p progressView, printed []roundFailureView) []string {
+	var out []string
+	named := func(label string, addresses []string, omitted int) {
+		if len(addresses)+omitted == 0 {
+			return
+		}
+		row := "    " + muted(label+" ") + addr(strings.Join(addresses, ", "))
+		if omitted > 0 {
+			row += muted(fmt.Sprintf(" …(+%d more)", omitted))
+		}
+		out = append(out, row)
+	}
+	said := map[string]bool{}
+	for _, f := range printed {
+		said[f.Address] = true
+	}
+	more := len(p.Failed) + p.FailedOmitted - len(said)
+	for _, a := range p.Failed {
+		if !said[a] {
+			more--
+			out = append(out, "    "+styles.ErrorStyle.Render("✗ ")+addr(a))
+		}
+	}
+	if more > 0 {
+		out = append(out, "    "+styles.ErrorStyle.Render("✗ ")+muted(fmt.Sprintf("…(+%d more)", more)))
+	}
+	named("landed", p.Landed, p.LandedOmitted)
+	named("running", p.Running, p.RunningOmitted)
+	return out
 }
 
 // refusedSegment counts the action results the last apply sent that were not taken.
@@ -1331,6 +1404,9 @@ func convergenceDetail(c convergenceView) []string {
 	if len(c.Rounds) > 0 {
 		detail = append(detail, section("rounds"))
 		for _, r := range c.Rounds {
+			if p := c.Progress; p != nil && p.Round == r.Round {
+				r.progress = p
+			}
 			detail = append(detail, roundLines(r)...)
 		}
 	}
@@ -1393,8 +1469,8 @@ func actionRequestLines(r actionRequestView, refused string) []string {
 	return out
 }
 
-// roundLines renders one round: its status and counts, then what went wrong or
-// warned in it.
+// roundLines renders one round: its status and counts, then what failed, how its apply
+// is going (progressLines), and what else went wrong or warned in it.
 func roundLines(r roundView) []string {
 	row := "  " + muted(fmt.Sprintf("round %d", r.Round)) + dot() + bold(roundStatusWord(r.Status), roundStatusColor(r.Status))
 	counts := []string{}
@@ -1430,6 +1506,9 @@ func roundLines(r roundView) []string {
 	out := []string{row}
 	for _, f := range r.Failures {
 		out = append(out, "    "+styles.ErrorStyle.Render("✗ ")+addr(f.Address)+muted(": ")+styles.ToolErrorMessageStyle.Render(f.Error))
+	}
+	if r.progress != nil {
+		out = append(out, progressLines(*r.progress, r.Failures)...)
 	}
 	for _, a := range r.Actions {
 		word, col := actionVerdict(a)
@@ -1839,15 +1918,19 @@ func shortDigest(d string) string {
 
 // --- turf_show ----------------------------------------------------------------
 //
-// show returns OpenTofu's own json-format document — a round's plan, exactly as
-// `tofu show -json` prints it, or the workspace's state — redacted by the server
-// (sensitive values read "__cty_sensitive__", the *_sensitive shadows kept). It is
-// the one surface that carries the per-resource plan, so this renderer is where the
-// attribute diffs live: each change as a header in Terraform's glyph idiom, then its
-// before → after diff, with the document's own after_unknown overlaid so a pending
-// attribute reads "(known after apply)".
+// show returns a round's plan or the workspace's state, redacted by the server
+// (sensitive values read "__cty_sensitive__"). A plan is OpenTofu's own json-format
+// document, exactly as `tofu show -json` prints it, with full: true and from a server
+// before 1.8; by default it is the server's compact view of one, and with address the
+// document's rows there (compactplan.go renders those two, to the same look). It is the
+// one surface that carries the per-resource plan, so this renderer is where the attribute
+// diffs live: each change as a header in Terraform's glyph idiom, then its before → after
+// diff, with the document's own after_unknown overlaid so a pending attribute reads
+// "(known after apply)".
 
 type showView struct {
+	// View names a view of a plan that is not the document; absent on the document.
+	View string `json:"view,omitempty"`
 	// PlannedValues is present on every plan document, changes or not; a state
 	// document has Values instead.
 	PlannedValues     json.RawMessage       `json:"planned_values,omitempty"`
@@ -1953,6 +2036,16 @@ func renderShow(msg *types.Message, s spinner.Spinner, ss service.SessionStateRe
 	if argString(msg, "what") == "state" || (v.Values != nil && v.PlannedValues == nil) {
 		return renderStateDoc(msg, s, ss, width, head, v)
 	}
+	switch v.View {
+	case "":
+	case "compact":
+		return renderCompactPlan(msg, s, ss, width, head)
+	case "address":
+		return renderPlanRows(msg, s, ss, width, head)
+	default:
+		// A newer server's view: read as the document it would say "no changes".
+		return line(msg, s, head, width)
+	}
 	p := summarizePlanDoc(v)
 	summary := appendDot(head, planCountsTally(p))
 	return lineWithDetail(msg, s, ss, summary, planDocDetail(v), width)
@@ -1969,13 +2062,17 @@ func showHead(msg *types.Message) string {
 	if pf := argString(msg, "planfile"); pf != "" {
 		// A planfile is the planned round, named by its ref; convergence_id
 		// and round are not read beside it.
-		return head + dot() + muted("planfile ") + addr(pf)
+		head += dot() + muted("planfile ") + addr(pf)
+	} else {
+		if id := argString(msg, "convergence_id"); id != "" {
+			head += dot() + addr(id)
+		}
+		if n := argInt(msg, "round"); n > 0 {
+			head += dot() + muted(fmt.Sprintf("round %d", n))
+		}
 	}
-	if id := argString(msg, "convergence_id"); id != "" {
-		head += dot() + addr(id)
-	}
-	if n := argInt(msg, "round"); n > 0 {
-		head += dot() + muted(fmt.Sprintf("round %d", n))
+	if a := argString(msg, "address"); a != "" {
+		head += dot() + addr(truncateStr(a, 80))
 	}
 	return head
 }
@@ -2063,34 +2160,18 @@ func planDocDetail(v showView) []string {
 			rows = append(rows, rc)
 		}
 	}
-	const maxRows = 25
-	for i, rc := range rows {
-		if i == maxRows {
-			detail = append(detail, muted(fmt.Sprintf("…(+%d more resource changes)", len(rows)-maxRows)))
-			break
-		}
-		detail = append(detail, resourceChangeHeader(rc, ""))
-		detail = append(detail, resourceChangeDiff(rc.Change, "  ")...)
-	}
+	detail = append(detail, resourceChangeRows(rows)...)
 	if len(v.ResourceDrift) > 0 {
 		detail = append(detail, section("changed outside Turf"))
 		for _, rc := range v.ResourceDrift {
-			note := styles.WarningStyle.Render("drifted")
-			if rc.Change.After == nil {
-				note = styles.ErrorStyle.Render("gone")
-			}
-			detail = append(detail, "  "+addr(planRowAddr(rc.Address, rc.Deposed))+dot()+note)
+			detail = append(detail, "  "+driftHeader(rc.Address, rc.Deposed, rc.Change.After == nil))
 			detail = append(detail, resourceChangeDiff(rc.Change, "    ")...)
 		}
 	}
 	if len(v.DeferredChanges) > 0 {
 		detail = append(detail, section("deferred"))
 		for _, d := range v.DeferredChanges {
-			row := "  " + resourceChangeHeader(d.ResourceChange, "")
-			if d.Reason != "" {
-				row += dot() + styles.WarningStyle.Render(d.Reason)
-			}
-			detail = append(detail, row)
+			detail = append(detail, "  "+deferredRow(d.ResourceChange, d.Reason))
 		}
 	}
 	if lines := outputChangeLines(v.OutputChanges); len(lines) > 0 {
@@ -2105,6 +2186,48 @@ func planDocDetail(v showView) []string {
 		}
 	}
 	return detail
+}
+
+// maxPlanRows is how many of a plan's resource changes the expansion prints.
+const maxPlanRows = 25
+
+func moreChanges(n int) string {
+	return muted(fmt.Sprintf("…(+%d more resource changes)", n))
+}
+
+// resourceChangeRows renders resource changes, each a header and its attribute diff. One
+// that does nothing, which only a show of its address lists, says so.
+func resourceChangeRows(rows []resourceChangeView) []string {
+	var out []string
+	for i, rc := range rows {
+		if i == maxPlanRows {
+			return append(out, moreChanges(len(rows)-i))
+		}
+		header, diff := resourceChangeHeader(rc, ""), resourceChangeDiff(rc.Change, "  ")
+		if !worthARow(rc) && len(diff) == 0 {
+			header += dot() + muted("no changes")
+		}
+		out = append(append(out, header), diff...)
+	}
+	return out
+}
+
+// driftHeader is the header of an object that changed outside Turf, or that is gone.
+func driftHeader(address, deposed string, gone bool) string {
+	note := styles.WarningStyle.Render("drifted")
+	if gone {
+		note = styles.ErrorStyle.Render("gone")
+	}
+	return addr(planRowAddr(address, deposed)) + dot() + note
+}
+
+// deferredRow is a change left to a later round, and why.
+func deferredRow(rc resourceChangeView, reason string) string {
+	row := resourceChangeHeader(rc, "")
+	if reason != "" {
+		row += dot() + styles.WarningStyle.Render(reason)
+	}
+	return row
 }
 
 // worthARow reports whether a resource change belongs in the expansion. Terraform
