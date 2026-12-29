@@ -94,15 +94,12 @@ func renderCompactPlan(msg *types.Message, s spinner.Spinner, ss service.Session
 	if !parseContent(msg, &v) {
 		return fallbackLine(msg, s, ss, width)
 	}
-	lists := [][]compactRowView{v.Changes, v.Drift, v.Outputs}
-	named, unsaid := false, false
-	for _, rows := range lists {
-		named = named || slices.ContainsFunc(rows, func(r compactRowView) bool { return len(r.Sensitive) > 0 })
-	}
-	if named || asksRevealed(msg) {
-		for _, rows := range lists {
-			for i := range rows {
-				unsaid = !rows[i].mask(named) || unsaid
+	revealed := asksRevealed(msg)
+	var notes []string
+	for _, rows := range [][]compactRowView{v.Changes, v.Drift, v.Outputs} {
+		for i := range rows {
+			if (revealed || len(rows[i].Sensitive) > 0) && !rows[i].mask() {
+				notes = append(notes, unmatchedNote(cmp.Or(rows[i].Address, rows[i].Name)))
 			}
 		}
 	}
@@ -118,16 +115,13 @@ func renderCompactPlan(msg *types.Message, s spinner.Spinner, ss service.Session
 	if missing > 0 {
 		summary += dot() + styles.WarningStyle.Render(fmt.Sprintf("%d row(s) not listed", missing))
 	}
-	detail := v.detail()
-	if unsaid {
-		detail = append(unsaidLine(), detail...)
-	}
-	return lineWithDetail(msg, s, ss, summary, detail, width)
+	return lineWithDetail(msg, s, ss, summary, append(notes, v.detail()...), width)
 }
 
-// unsaidLine says why values that need not be sensitive are not printed.
-func unsaidLine() []string {
-	return []string{styles.WarningStyle.Render("…(values not shown: the result does not say which are sensitive)")}
+// unmatchedNote says why a row's values are not printed, where a path it names as
+// sensitive is of none of them.
+func unmatchedNote(row string) string {
+	return styles.WarningStyle.Render("…(values of " + row + " not shown: it names a sensitive path it does not have)")
 }
 
 // detail is planDocDetail for the compact view: the same sections, in the same order.
@@ -246,17 +240,15 @@ func (r compactRowView) valuesNotListed(indent string) []string {
 }
 
 // mask puts the sensitive placeholder over the values the screen may not have, of a row
-// that has them in the clear, and is the only thing that decides which. named says that
-// the view names its sensitive values: a row that names none then has none. Where it
-// does not, or names one that is not here, all of the row is taken for sensitive, and
-// mask reports false if that hid anything.
-func (r *compactRowView) mask(named bool) bool {
-	if named && r.maskNamed() {
+// that has them in the clear, and is the only thing that decides which: those Sensitive
+// names. A row that names none has none. Where a name is of nothing in the row, all of
+// the row is hidden, and mask reports false.
+func (r *compactRowView) mask() bool {
+	if r.maskNamed() {
 		return true
 	}
-	hid := r.After != nil || len(r.Diff) > 0
 	r.maskAll()
-	return !hid
+	return false
 }
 
 // maskNamed hides the values the row's Sensitive names. In the clear a path goes on into
@@ -820,17 +812,17 @@ func renderPlanRows(msg *types.Message, s spinner.Spinner, ss service.SessionSta
 	if !parseContent(msg, &v) {
 		return fallbackLine(msg, s, ss, width)
 	}
-	var detail []string
+	var notes []string
 	for _, rows := range [][]resourceChangeView{v.Changes, v.Drift} {
 		for i := range rows {
 			rows[i].Change.annotated = true
 			if len(rows[i].Sensitive) > 0 && !rows[i].Change.markSensitive(rows[i].Sensitive) {
-				detail = unsaidLine()
+				notes = append(notes, unmatchedNote(rows[i].Address))
 			}
 		}
 	}
 	rest := showView{ResourceDrift: v.Drift, DeferredChanges: v.Deferred}
-	detail = append(append(detail, resourceChangeRows(v.Changes)...), planDocDetail(rest)...)
+	detail := append(append(notes, resourceChangeRows(v.Changes)...), planDocDetail(rest)...)
 	rest.ResourceChanges = v.Changes
 	return lineWithDetail(msg, s, ss, appendDot(head, planCountsTally(summarizePlanDoc(rest))), detail, width)
 }

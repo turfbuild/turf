@@ -258,12 +258,10 @@ func TestShow_CompactSaysWhatIsNotListed(t *testing.T) {
 	}
 }
 
-// With show_sensitive the view has its secrets in the clear and does not say which they
-// are, so the screen has none of its values, nor the keys inside them.
-// A plan read with show_sensitive names its secrets. One that names none may have none,
-// or be of a server that does not say: all of it is hidden, and the row says why.
-func TestShow_CompactHidesWhatWasRevealed(t *testing.T) {
-	view := compactPlan(`
+// A row whose names do not fit it cannot be masked by them: the screen has none of its
+// values, nor the keys inside them, and says so.
+func TestShow_CompactHidesARowItsNamesDoNotFit(t *testing.T) {
+	view := strings.ReplaceAll(compactPlan(`
 		{"address":"acme_vault.a","actions":["create"],"after":{"password":"hunter2","entries":{"hunter2@corp":"x"}},"unknown":["id","entries[\"hunter2@new\"]","more.hunter2"]},
 		{"address":"acme_vault.b","actions":["delete","create"],"replace_paths":[["entries","hunter2@corp"]],"diff":{
 			"password":{"before":"hunter2","after":"hunter2-new"},
@@ -275,14 +273,15 @@ func TestShow_CompactHidesWhatWasRevealed(t *testing.T) {
 		{"address":"acme_vault.c","actions":["create"],"after":"hunter2"}`,
 		`"drift":[{"address":"acme_vault.b","actions":["update"],"diff":{"password":{"before":"hunter2","after":"hunter2"}}}],
 		 "outputs":[{"name":"all","actions":["create"],"after":{"hunter2":"hunter2"},"unknown":["all.hunter2_id"]},
-			{"name":"one","actions":["update"],"diff":{"one.hunter2":{"before":"hunter2","after":"x"}}}]`)
-	for _, args := range []string{`{"convergence_id":"p-1","show_sensitive":true}`, `{"show_sensitive":"true"}`, `{"show_sens`} {
+			{"name":"one","actions":["update"],"diff":{"one.hunter2":{"before":"hunter2","after":"x"}}}]`), `"actions":`, `"sensitive":["elsewhere"],"actions":`)
+	for _, args := range []string{`{"convergence_id":"p-1","show_sensitive":true}`, `{"show_sens`, ""} {
 		for _, ss := range []service.SessionStateReader{hiddenState{}, service.StaticSessionState{}} {
 			secretAbsent(t, plainNorm(renderWithArgs("turf_show", view, args, ss, 1)), "hunter2", "show compact "+args)
 		}
 	}
 	out := plainNorm(renderWithArgs("turf_show", view, `{"show_sensitive":true}`, service.StaticSessionState{}, 1))
-	wantInOrder(t, out, "…(values not shown: the result does not say which are sensitive)",
+	wantInOrder(t, out, "…(values of acme_vault.a not shown: it names a sensitive path it does not have)", "…(values of acme_vault.b not shown",
+		"…(values of all not shown", "…(values of one not shown",
 		"+ acme_vault.a", "+ entries = (sensitive value)", "+ id = (known after apply)", "+ more = (sensitive value)", "+ password = (sensitive value)",
 		"-/+ acme_vault.b · forces replacement: entries", "+ added = (sensitive value)", "~ arn = (known after apply)", "~ entries = (sensitive value) → (sensitive value)",
 		"- gone = (sensitive value)", "~ list = (sensitive value) → (sensitive value)", "~ other = (sensitive value) → (sensitive value)",
@@ -290,18 +289,6 @@ func TestShow_CompactHidesWhatWasRevealed(t *testing.T) {
 		"+ acme_vault.c", "+ (sensitive value)",
 		"changed outside Turf:", "~ password = (sensitive value) → (sensitive value)",
 		"outputs:", "+ all = (sensitive value)", "~ one = (sensitive value) → (sensitive value)")
-
-	// Not asked for, or refused, the values are the server's to have hidden already.
-	for _, args := range []string{"", `{}`, `{"show_sensitive":false}`} {
-		out := plainNorm(renderWithArgs("turf_show", compactPlan(`{"address":"acme_a.a","actions":["create"],"after":{"size":3}}`, ""), args, service.StaticSessionState{}, 1))
-		wantInOrder(t, out, "+ size = 3")
-	}
-
-	// Nothing hidden, nothing to say.
-	out = plainNorm(renderWithArgs("turf_show", compactPlan(`{"address":"acme_a.a","actions":["delete"]}`, ""), `{"show_sensitive":true}`, service.StaticSessionState{}, 1))
-	if strings.Contains(out, "not shown") {
-		t.Fatalf("no values, and a note about them:\n%s", out)
-	}
 }
 
 func TestShow_CompactMasksWhatIsNamed(t *testing.T) {
@@ -351,6 +338,11 @@ func TestShow_CompactMasksWhatIsNamed(t *testing.T) {
 			absent: []string{"users."},
 		},
 		{
+			name: "an unknown key, in a row that names none",
+			row:  `{"address":"acme_db.main","actions":["create"],"after":{"size":3,"tags":{"env":"dev"}},"unknown":["tags.rev","users.hunter2"]}`,
+			want: []string{"+ size = 3", `+ env = "dev"`, "+ rev = (known after apply)", "+ users[*] = (known after apply)"},
+		},
+		{
 			name: "a key on a side of its map that is hidden",
 			row:  `{"address":"acme_db.main","actions":["update"],"diff":{"users.hunter2":{"after":"x"},"users.app":{"before":"y"}},"sensitive":["users.hunter2"]}`,
 			want: []string{"~ users = " + hidden + " → " + hidden, `- users.app = "y"`},
@@ -365,7 +357,7 @@ func TestShow_CompactMasksWhatIsNamed(t *testing.T) {
 		{
 			name: "a name of nothing in the row",
 			row:  `{"address":"acme_db.main","actions":["update"],"diff":{"conn":{"before":{"pw":"hunter2"},"after":{"pw":"hunter2-new"}}},"sensitive":["conn[\"pw\"]"]}`,
-			want: []string{"…(values not shown", "~ conn = " + hidden + " → " + hidden},
+			want: []string{"…(values of acme_db.main not shown", "~ conn = " + hidden + " → " + hidden},
 		},
 	}
 	for _, c := range cases {
@@ -381,8 +373,18 @@ func TestShow_CompactMasksWhatIsNamed(t *testing.T) {
 		})
 	}
 
-	// The names are the rows': one that has none has no secret, where another has. They
-	// count whatever the call's arguments say.
+	// A row that names none has no secret, alone or beside one that has.
+	for _, args := range []string{"", `{}`, `{"show_sensitive":false}`, `{"show_sensitive":true}`} {
+		out := plainNorm(renderWithArgs("turf_show", compactPlan(`{"address":"acme_a.a","actions":["create"],"after":{"size":3,"tags":{"env":"dev"}},"unknown":["id"]},
+			{"address":"acme_a.b","actions":["update"],"diff":{"tags.env":{"before":"dev","after":"prod"}}}`,
+			`"outputs":[{"name":"url","actions":["create"],"after":"https://shop.example"}]`), args, service.StaticSessionState{}, 1))
+		wantInOrder(t, out, "+ id = (known after apply)", "+ size = 3", `+ env = "dev"`, `~ tags.env = "dev" → "prod"`, `+ url = "https://shop.example"`)
+		if strings.Contains(out, "sensitive") || strings.Contains(out, "not shown") {
+			t.Errorf("no secret, and the view speaks of one, asked with %s:\n%s", args, out)
+		}
+	}
+
+	// The names count whatever the call's arguments say.
 	view := compactPlan(`{"address":"acme_db.main","actions":["create"],"after":{"size":3}}`,
 		`"drift":[{"address":"acme_db.main","actions":["update"],"diff":{"password":{"before":"hunter2","after":"hunter2-new"}},"sensitive":["password"]}],
 		 "outputs":[{"name":"all","actions":["create"],"after":"hunter2","sensitive":["all"]},
@@ -519,7 +521,7 @@ func TestShow_AddressMasksWhatIsNamed(t *testing.T) {
 
 	out = show(`"change":{"actions":["update"],"before":{"conn":{"pw":"hunter2"}},"after":{"conn":{"pw":"hunter2-new"}}},"sensitive":["conn[\"pw\"]"]`)
 	secretAbsent(t, out, "hunter2", "a name of nothing in the row")
-	wantInOrder(t, out, "…(values not shown", "acme_db.main · drifted")
+	wantInOrder(t, out, "…(values of acme_db.main not shown: it names a sensitive path it does not have)", "acme_db.main · drifted")
 }
 
 // A view a newer server has must not read as an empty plan.
