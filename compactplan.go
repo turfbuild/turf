@@ -141,7 +141,7 @@ func (v compactPlanView) detail() []string {
 	var detail []string
 	for i, r := range v.Changes {
 		if i == maxPlanRows {
-			detail = append(detail, moreChangesByKind(v.Changes[i:], func(r compactRowView) []string { return r.Actions }))
+			detail = append(detail, moreChangesByKind(v.Changes[i:], func(r compactRowView) string { return changeKind(r.Actions) }))
 			break
 		}
 		detail = append(detail, r.header())
@@ -238,13 +238,22 @@ func kindsWords(kinds map[string]int) string {
 }
 
 // moreChangesByKind is moreChanges with what the rows not printed do, so that one that
-// destroys or replaces something is not missed.
-func moreChangesByKind[R any](rows []R, actions func(R) []string) string {
+// destroys or replaces something is not missed. A row of no kind changes nothing.
+func moreChangesByKind[R any](rows []R, kind func(R) string) string {
 	kinds := map[string]int{}
 	for _, r := range rows {
-		kinds[changeKind(actions(r))]++
+		kinds[kind(r)]++
 	}
-	return styles.WarningStyle.Render(fmt.Sprintf("…(+%d more resource changes: %s)", len(rows), kindsWords(kinds)))
+	unchanged := kinds[""]
+	delete(kinds, "")
+	switch changes := len(rows) - unchanged; {
+	case changes == 0:
+		return muted(fmt.Sprintf("…(+%d unchanged)", unchanged))
+	case unchanged == 0:
+		return styles.WarningStyle.Render(fmt.Sprintf("…(+%d more resource changes: %s)", changes, kindsWords(kinds)))
+	default:
+		return styles.WarningStyle.Render(fmt.Sprintf("…(+%d more resource changes: %s; +%d unchanged)", changes, kindsWords(kinds), unchanged))
+	}
 }
 
 // identityNote says that a resource's identity changes. An identity is a whole object,

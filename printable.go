@@ -5,6 +5,9 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // This file keeps what a result carries from driving the terminal. A map key, a name or
@@ -107,4 +110,49 @@ func cleanStringsAs(v reflect.Value, clean func(string) string) {
 			v.SetMapIndex(k, e)
 		}
 	}
+}
+
+// messageMark stands before a message in a row, for hang to find. No text of a result
+// holds one: a control character is escaped by then.
+const messageMark = "\x00"
+
+// message is a message as it stands in a row, of which it is the end.
+func message(style lipgloss.Style, text string) string {
+	lines := strings.Split(strings.TrimSpace(strings.ReplaceAll(text, "\t", "    ")), "\n")
+	for i, l := range lines {
+		lines[i] = style.Render(strings.TrimRight(l, " "))
+	}
+	return messageMark + strings.Join(lines, "\n")
+}
+
+// hang puts a bar before every line of a row but its first, whether the message in it
+// breaks there or the terminal's width does. No row of a plan or a round starts with one,
+// so a message cannot add a line that reads as theirs. A row without a message has one
+// line, and is left as it is.
+func hang(row string, width int) string {
+	if !strings.ContainsAny(row, messageMark+"\n") {
+		return row
+	}
+	row = strings.ReplaceAll(row, messageMark, "")
+	plain := ansi.Strip(row)
+	bar := strings.Repeat(" ", len(plain)-len(strings.TrimLeft(plain, " "))+2) + muted("│ ")
+	first, rest, more := strings.Cut(row, "\n")
+	if width > 0 {
+		if wrapped, _, over := strings.Cut(lipgloss.Wrap(first, width, ""), "\n"); over {
+			// What does not fit goes on in the narrower lines.
+			end := ansi.StringWidth(wrapped)
+			left := ansi.TruncateLeft(ansi.Strip(first), end, "")
+			end += len(left) - len(strings.TrimLeft(left, " "))
+			left = ansi.TruncateLeft(first, end, "")
+			if more {
+				left += "\n" + rest
+			}
+			first, rest, more = wrapped, left, true
+		}
+		rest = lipgloss.Wrap(rest, max(width-ansi.StringWidth(bar), 1), "")
+	}
+	if !more {
+		return first
+	}
+	return first + "\n" + bar + strings.ReplaceAll(rest, "\n", "\n"+bar)
 }

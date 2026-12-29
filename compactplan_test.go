@@ -606,6 +606,39 @@ func TestShow_AddressRowsThatChangeNoAttribute(t *testing.T) {
 	if out := show(strings.Join(many, ",")); !strings.Contains(out, "…(+3 more resource changes: 2 destroy, 1 forget)") {
 		t.Fatalf("what is past the bound: %s", out)
 	}
+	// A row that does nothing is here because its address was asked for.
+	for i := range many {
+		many[i] = fmt.Sprintf(`{"address":"acme_disk.data[%d]","change":{"actions":["no-op"],%s}}`, i, same)
+	}
+	if out := show(strings.Join(many, ",")); !strings.HasSuffix(out, "acme_disk.data[24] · no changes …(+3 unchanged)") {
+		t.Fatalf("rows that do nothing: %s", out)
+	}
+	many[maxPlanRows] = `{"address":"acme_disk.b","previous_address":"acme_disk.a","change":{"actions":["no-op"],` + same + `}}`
+	if out := show(strings.Join(many, ",")); !strings.HasSuffix(out, "…(+1 more resource changes: 1 move or import; +2 unchanged)") {
+		t.Fatalf("a move among them: %s", out)
+	}
+}
+
+// A value of another shape prints both sides, and one that is or was a secret neither.
+func TestShow_AddressRowOfAnotherShape(t *testing.T) {
+	const change = `{"actions":["update"],"before":{"a":[80,90],"b":"all","c":{"k":1},"d":{"k":1},"e":"hunter1","f":[1]},
+		"after":{"a":"all","b":{"p":80},"c":[2],"d":{"k":2},"e":["hunter2"],"f":null},"after_unknown":{"f":true},
+		"before_sensitive":{"e":true},"after_sensitive":{"e":[true]}}`
+	render := func(content string) string {
+		return plainNorm(renderFor("turf_show", content, service.StaticSessionState{}))
+	}
+	out := render(`{"view":"address","changes":[{"address":"acme_a.a","change":` + change + `}]}`)
+	wantInOrder(t, out, "~ acme_a.a", "- a = [80, 90]", `+ a = "all"`, `- b = "all"`, "+ b = {", "+ p = 80", "- c = {", "- k = 1", "+ c = [2]",
+		"~ d = {", "k = 2", "~ e = (sensitive value) → (sensitive value)", "~ f = (known after apply)")
+	if strings.Contains(out, "hunter") {
+		t.Fatalf("a secret is printed:\n%s", out)
+	}
+	// The document's rows are as they were.
+	out = render(`{"planned_values":{},"resource_changes":[{"address":"acme_a.a","change":` + strings.Replace(change, `"actions"`, `"before_identity":{"id":"1"},"after_identity":{"id":"2"},"actions"`, 1) + `}]}`)
+	wantInOrder(t, out, "~ acme_a.a", `~ a = "all"`, "~ b = {", "~ c = [2]", "~ d = {")
+	if strings.Contains(out, "80, 90") || strings.Contains(out, "identity") {
+		t.Fatalf("the document says more than it did:\n%s", out)
+	}
 }
 
 // An address row's masks are its own copy's. What another copy marks, Sensitive names.

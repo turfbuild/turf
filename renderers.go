@@ -180,11 +180,16 @@ func toolTitle(msg *types.Message) string {
 // a one-line body, wrapped to width with the muted tool-message base style (so it
 // sits like every other tool). The title leads every turf line — styled with the
 // same neutral styles.ToolName cagent's built-in renderers use — so turf tools read
-// as first-class conversation entries with a consistent, English-readable name.
-func line(msg *types.Message, s spinner.Spinner, body string, width int) string {
+// as first-class conversation entries with a consistent, English-readable name. Each of
+// rows goes on a line below it.
+func line(msg *types.Message, s spinner.Spinner, body string, width int, rows ...string) string {
 	content := toolcommon.Icon(msg, s) + styles.ToolName.Render(toolTitle(msg))
 	if body != "" {
 		content += " " + body
+	}
+	content = hang(content, width)
+	for _, r := range rows {
+		content += "\n" + hang("    "+r, width)
 	}
 	return styles.RenderComposite(styles.ToolMessageStyle.Width(width), content)
 }
@@ -193,15 +198,10 @@ func line(msg *types.Message, s spinner.Spinner, body string, width int) string 
 // has expanded tool output (Ctrl+O). detail lines are already styled strings; a
 // line may carry leading spaces to nest beneath a section header.
 func lineWithDetail(msg *types.Message, s spinner.Spinner, ss service.SessionStateReader, summary string, detail []string, width int) string {
-	if ss.HideToolResults() || len(detail) == 0 {
-		return line(msg, s, summary, width)
+	if ss.HideToolResults() {
+		detail = nil
 	}
-	var b strings.Builder
-	b.WriteString(summary)
-	for _, d := range detail {
-		b.WriteString("\n    " + d)
-	}
-	return line(msg, s, b.String(), width)
+	return line(msg, s, summary, width, detail...)
 }
 
 // errorLine renders a failed tool call, surfacing the framework's error text
@@ -237,7 +237,7 @@ func errorLine(msg *types.Message, s spinner.Spinner, ss service.SessionStateRea
 		return line(msg, s, targetSeg+styles.ToolErrorMessageStyle.Render(flat), width), true
 	}
 	// Expanded: the full error, wrapped across lines by line()'s width styling.
-	return line(msg, s, targetSeg+styles.ToolErrorMessageStyle.Render(text), width), true
+	return line(msg, s, targetSeg+message(styles.ToolErrorMessageStyle, text), width), true
 }
 
 // fallbackLine is the standard post-parseContent fallback: the framework's error
@@ -386,12 +386,12 @@ func section(label string) string { return muted(label + ":") }
 const maxDiffLines = 60
 
 func attrDiff(before, after map[string]any, beforeMask, afterMask any, indent string) []string {
-	return attrDiffNoted(before, after, beforeMask, afterMask, sensitivityMoves(before, after, beforeMask, afterMask, nil), indent)
+	return attrDiffNoted(before, after, beforeMask, afterMask, sensitivityMoves(before, after, beforeMask, afterMask, nil), false, indent)
 }
 
 // attrDiffNoted is attrDiff for a change whose moves of sensitivity are already known:
 // the server's own account of them, which can say that a value it withheld is unchanged.
-func attrDiffNoted(before, after map[string]any, beforeMask, afterMask any, moves []sensitivityMove, indent string) []string {
+func attrDiffNoted(before, after map[string]any, beforeMask, afterMask any, moves []sensitivityMove, bothShapes bool, indent string) []string {
 	movesOf := map[string][]sensitivityMove{}
 	for _, m := range moves {
 		if len(m.Path) == 0 {
@@ -454,6 +454,9 @@ func attrDiffNoted(before, after map[string]any, beforeMask, afterMask any, move
 			// sensitive *collection* reads so too, rather than expanding and losing
 			// the arrow.
 			out = append(out, indent+bold("~", styles.Accent)+" "+head+muted(maskedVal(bv, bm))+muted(" → ")+colored(maskedVal(av, am), styles.Accent))
+		case bothShapes && anotherShape(bv, av):
+			out = append(out, renderValue(bold("-", styles.Error), head, bv, bm, indent, styles.Error)...)
+			out = append(out, renderValue(bold("+", styles.Success), head, av, am, indent, styles.Success)...)
 		default:
 			// A collection changed: mark the header and expand the new value. A full
 			// per-line recursive sub-diff (mixed +/-/~ inside the block) is a deliberate
@@ -1411,7 +1414,7 @@ func convergenceDetail(c convergenceView) []string {
 	if orphans := orphanRefusals(c); len(orphans) > 0 {
 		detail = append(detail, section("refused"))
 		for _, key := range orphans {
-			detail = append(detail, "  "+addr(key)+muted(": ")+styles.ErrorStyle.Render(c.Refused[key]))
+			detail = append(detail, "  "+addr(key)+muted(": ")+message(styles.ErrorStyle, c.Refused[key]))
 		}
 	}
 	if len(c.Rounds) > 0 {
@@ -1433,7 +1436,7 @@ func convergenceDetail(c convergenceView) []string {
 		}
 	}
 	if c.Error != "" {
-		detail = append(detail, styles.ToolErrorMessageStyle.Render(c.Error))
+		detail = append(detail, message(styles.ToolErrorMessageStyle, c.Error))
 	}
 	return detail
 }
@@ -1467,17 +1470,17 @@ func actionRequestLines(r actionRequestView, refused string) []string {
 	}
 	out := []string{head}
 	if r.Prompt != "" {
-		out = append(out, "    "+r.Prompt)
+		out = append(out, "    "+message(styles.NoStyle, r.Prompt))
 	}
 	if r.IfFailed != "" {
-		out = append(out, "    "+muted("if it fails: "+r.IfFailed))
+		out = append(out, "    "+muted("if it fails: ")+message(styles.MutedStyle, r.IfFailed))
 	}
 	var inputs map[string]any
 	if len(r.Inputs) > 0 && json.Unmarshal(r.Inputs, &inputs) == nil && len(inputs) > 0 {
 		out = append(out, kvLines(inputs, "    ", 12)...)
 	}
 	if refused != "" {
-		out = append(out, "    "+styles.ErrorStyle.Render("refused: "+refused))
+		out = append(out, "    "+styles.ErrorStyle.Render("refused: ")+message(styles.ErrorStyle, refused))
 	}
 	return out
 }
@@ -1518,7 +1521,7 @@ func roundLines(r roundView) []string {
 	}
 	out := []string{row}
 	for _, f := range r.Failures {
-		out = append(out, "    "+styles.ErrorStyle.Render("✗ ")+addr(f.Address)+muted(": ")+styles.ToolErrorMessageStyle.Render(f.Error))
+		out = append(out, "    "+styles.ErrorStyle.Render("✗ ")+addr(f.Address)+muted(": ")+message(styles.ToolErrorMessageStyle, f.Error))
 	}
 	if r.progress != nil {
 		out = append(out, progressLines(*r.progress, r.Failures)...)
@@ -1535,37 +1538,37 @@ func roundLines(r roundView) []string {
 		}
 		row += dot() + bold(word, col)
 		if a.Detail != "" {
-			row += muted(": ") + styles.ToolErrorMessageStyle.Render(a.Detail)
+			row += muted(": ") + message(styles.ToolErrorMessageStyle, a.Detail)
 		}
 		out = append(out, row)
 		for _, w := range a.Warnings {
-			out = append(out, "      "+styles.WarningStyle.Render("⚠ "+w))
+			out = append(out, "      "+warning(w))
 		}
 	}
 	if r.ActionsOmitted > 0 {
 		out = append(out, "    "+muted(fmt.Sprintf("…(+%d more actions)", r.ActionsOmitted)))
 	}
 	for _, f := range r.CheckFailures {
-		out = append(out, "    "+styles.ErrorStyle.Render("failed the run: "+f))
+		out = append(out, "    "+styles.ErrorStyle.Render("failed the run: ")+message(styles.ErrorStyle, f))
 	}
 	out = append(out, checkLines(r.Checks)...)
 	for _, w := range sameReading(r.Warnings, r.Checks) {
-		out = append(out, "    "+styles.WarningStyle.Render("⚠ "+w))
+		out = append(out, "    "+warning(w))
 	}
 	for _, d := range planLines(r.Diagnostics, r.Checks) {
-		out = append(out, "    "+muted(d))
+		out = append(out, "    "+message(styles.MutedStyle, d))
 	}
 	if r.CancelCause != "" {
-		out = append(out, "    "+muted("cancelled: "+r.CancelCause))
+		out = append(out, "    "+muted("cancelled: ")+message(styles.MutedStyle, r.CancelCause))
 	}
 	if r.DeclineReason != "" {
-		out = append(out, "    "+muted("declined: "+r.DeclineReason))
+		out = append(out, "    "+muted("declined: ")+message(styles.MutedStyle, r.DeclineReason))
 	}
 	if r.StaleReason != "" {
-		out = append(out, "    "+muted("stale: "+r.StaleReason))
+		out = append(out, "    "+muted("stale: ")+message(styles.MutedStyle, r.StaleReason))
 	}
 	if r.Error != "" {
-		out = append(out, "    "+styles.ToolErrorMessageStyle.Render(r.Error))
+		out = append(out, "    "+message(styles.ToolErrorMessageStyle, r.Error))
 	}
 	return out
 }
@@ -1638,7 +1641,7 @@ func checkOutcomeRows(c *checksView, indent string) []string {
 func messagesWords(messages []string, omitted int) string {
 	var out string
 	if len(messages) > 0 {
-		out = muted(": ") + strings.Join(messages, "; ")
+		out = muted(": ") + message(styles.NoStyle, strings.Join(messages, "; "))
 	}
 	if omitted > 0 {
 		out += muted(fmt.Sprintf(" (+%d more)", omitted))
@@ -2244,7 +2247,12 @@ func resourceChangeRows(rows []resourceChangeView) []string {
 			if !rc.Change.annotated {
 				return append(out, moreChanges(len(rows)-i))
 			}
-			return append(out, moreChangesByKind(rows[i:], func(rc resourceChangeView) []string { return rc.Change.Actions }))
+			return append(out, moreChangesByKind(rows[i:], func(rc resourceChangeView) string {
+				if !worthARow(rc) {
+					return "" // asked for by its address
+				}
+				return changeKind(rc.Change.Actions)
+			}))
 		}
 		header, diff := resourceChangeHeader(rc, ""), resourceChangeDiff(rc.Change, "  ")
 		if rc.Change.movesIdentity() {
@@ -2322,7 +2330,7 @@ func resourceChangeDiff(ch changeView, indent string) []string {
 		return []string{indent + muted("(known after apply)")}
 	}
 	after, _ := overlaid.(map[string]any)
-	return attrDiffNoted(before, after, ch.BeforeSensitive, ch.AfterSensitive, ch.moves(overlaid), indent)
+	return attrDiffNoted(before, after, ch.BeforeSensitive, ch.AfterSensitive, ch.moves(overlaid), ch.annotated, indent)
 }
 
 // outputChangeLines renders the plan's output changes as one aligned diff: each
@@ -2348,7 +2356,7 @@ func outputChangeLines(changes map[string]changeView) []string {
 	if len(after) == 0 {
 		return nil
 	}
-	return attrDiffNoted(before, after, beforeMask, afterMask, moves, "  ")
+	return attrDiffNoted(before, after, beforeMask, afterMask, moves, false, "  ")
 }
 
 // replacePaths renders a change's replace_paths as "a.b, c[0]".
@@ -2760,7 +2768,7 @@ func renderWorkspaceShow(msg *types.Message, s spinner.Spinner, ss service.Sessi
 			detail = append(detail, driftNoticeLines(w.Drift, "    ")...)
 		}
 		if w.Warning != "" {
-			detail = append(detail, "  "+styles.WarningStyle.Render("⚠ "+w.Warning))
+			detail = append(detail, "  "+warning(w.Warning))
 		}
 	}
 	return lineWithDetail(msg, s, ss, summary, detail, width)
@@ -2855,7 +2863,7 @@ func identityLines(id *identityView, indent string) []string {
 		}
 	}
 	if id.Note != "" {
-		out = append(out, indent+"  "+muted(id.Note))
+		out = append(out, indent+"  "+message(styles.MutedStyle, id.Note))
 	}
 	return out
 }
@@ -3057,7 +3065,7 @@ func renderProviderDescribe(msg *types.Message, s spinner.Spinner, ss service.Se
 
 	var detail []string
 	if d.Description != "" {
-		detail = append(detail, muted(firstLine(d.Description)))
+		detail = append(detail, message(styles.MutedStyle, firstLine(d.Description)))
 	}
 	if len(d.Properties) > 0 {
 		detail = append(detail, section("attributes"))
@@ -3119,7 +3127,7 @@ func attrSchemaLine(name string, prop any, required bool) string {
 	m, _ := prop.(map[string]any)
 	out := addr(name)
 	if t, ok := m["type"].(string); ok && t != "" {
-		out += muted("  " + t)
+		out += muted("  " + printable(t))
 	}
 	usage, _ := m["usage"].(string)
 	if required {
@@ -3177,7 +3185,7 @@ func renderProviderSearch(msg *types.Message, s spinner.Spinner, ss service.Sess
 			row += dot() + muted("v"+p.Version)
 		}
 		if p.Description != "" {
-			row += dot() + muted(truncateStr(p.Description, 60))
+			row += dot() + message(styles.MutedStyle, truncateStr(p.Description, 60))
 		}
 		detail = append(detail, row)
 	}
@@ -3546,7 +3554,7 @@ func plural(n int, one, many string) string {
 func driftBindingRow(b driftBindingView) string {
 	row := addr(b.Provider) + muted(" → ") + bold(b.Source, styles.Accent)
 	if b.Description != "" {
-		row += dot() + muted(b.Description)
+		row += dot() + message(styles.MutedStyle, b.Description)
 	}
 	if b.Heard != "" {
 		row += dot() + driftHeardWord(b.Heard)
@@ -3606,7 +3614,7 @@ func renderDriftSources(msg *types.Message, s spinner.Spinner, ss service.Sessio
 	for _, src := range v.Sources {
 		row := bold(src.Name, styles.Accent)
 		if src.Description != "" {
-			row += dot() + muted(src.Description)
+			row += dot() + message(styles.MutedStyle, src.Description)
 		}
 		row += dot() + muted(plural(src.Workspaces, "workspace", "workspaces"))
 		detail = append(detail, row)
@@ -3747,7 +3755,7 @@ func renderWatch(msg *types.Message, s spinner.Spinner, ss service.SessionStateR
 	case "unwatched":
 		summary += dot() + bold("not watched", styles.TextMuted)
 		if r := unwatchedReason(w.Note); r != "" {
-			detail = append(detail, muted(r))
+			detail = append(detail, message(styles.MutedStyle, r))
 		}
 	case "":
 	default:
@@ -3989,7 +3997,7 @@ func initDetail(providers []initProviderView, vars []initVariableView, outs []in
 			}
 			switch {
 			case p.Error != "":
-				row += " " + styles.ErrorStyle.Render(p.Error)
+				row += " " + message(styles.ErrorStyle, p.Error)
 			case p.Version != "":
 				row += muted(" → ") + colored("v"+p.Version, styles.Success)
 			}
@@ -4100,10 +4108,14 @@ func planAction(actions []string) (label string, c color.Color, glyph string) {
 // warningLines renders a result's non-fatal diagnostics as ⚠-prefixed detail rows.
 // Every turf tool that reports warnings reports them the same way, so the shape is
 // shared rather than repeated per renderer.
+func warning(text string) string {
+	return styles.WarningStyle.Render("⚠ ") + message(styles.WarningStyle, text)
+}
+
 func warningLines(warnings []string) []string {
 	lines := make([]string, 0, len(warnings))
 	for _, w := range warnings {
-		lines = append(lines, styles.WarningStyle.Render("⚠ "+w))
+		lines = append(lines, warning(w))
 	}
 	return lines
 }

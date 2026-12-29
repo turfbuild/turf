@@ -490,7 +490,10 @@ func TestAttrDiff_MaskedChange(t *testing.T) {
 
 // oneLine is rendered output with its styling gone and every run of space, line breaks
 // included, a single one.
-func oneLine(s string) string { return strings.Join(strings.Fields(plainNorm(s)), " ") }
+// oneLine is a rendering without its line breaks, those a message is hung at included.
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(strings.ReplaceAll(plainNorm(s), "│ ", "")), " ")
+}
 
 // TestShow_SensitivityChanges: a change of what is sensitive reads as one placeholder and
 // a note, never a value from either side, whether the document says what moves or its
@@ -2616,7 +2619,7 @@ func TestInit_StackAndIdentityTokens(t *testing.T) {
 // plainFlat is plainNorm with wrapped lines joined, for asserting on a line that
 // is longer than the test's terminal.
 func plainFlat(s string) string {
-	return strings.Join(strings.Fields(plainNorm(s)), " ")
+	return oneLine(s)
 }
 
 // A stack name the server refuses leads the error line: the request's stack is
