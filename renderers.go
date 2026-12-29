@@ -1951,6 +1951,9 @@ type resourceChangeView struct {
 	Deposed      string     `json:"deposed,omitempty"`
 	ActionReason string     `json:"action_reason,omitempty"`
 	Change       changeView `json:"change"`
+	// Sensitive is, on a row of show's address view asked for with show_sensitive, the
+	// paths of the secrets in the change's two sides (markSensitive).
+	Sensitive []string `json:"sensitive,omitempty"`
 }
 
 type changeView struct {
@@ -1967,12 +1970,15 @@ type changeView struct {
 	// A document read with show_sensitive has neither.
 	SensitivityChanges []sensitivityMove `json:"sensitivity_changes,omitempty"`
 	SensitivityOnly    bool              `json:"sensitivity_only,omitempty"`
+
+	// annotated says that a change without SensitivityChanges has none.
+	annotated bool
 }
 
 // moves is the change's moves of sensitivity: the document's account, or what its masks
 // say. after is the change's After with its unknowns overlaid.
 func (ch changeView) moves(after any) []sensitivityMove {
-	if len(ch.SensitivityChanges) > 0 {
+	if len(ch.SensitivityChanges) > 0 || ch.annotated {
 		return ch.SensitivityChanges
 	}
 	return sensitivityMoves(ch.Before, after, ch.BeforeSensitive, ch.AfterSensitive, nil)
@@ -1980,7 +1986,7 @@ func (ch changeView) moves(after any) []sensitivityMove {
 
 // sensitivityOnly reports whether an update changes what is sensitive and no value.
 func (ch changeView) sensitivityOnly() bool {
-	if len(ch.SensitivityChanges) > 0 {
+	if len(ch.SensitivityChanges) > 0 || ch.annotated {
 		return ch.SensitivityOnly
 	}
 	after := withUnknowns(ch.After, ch.AfterUnknown)

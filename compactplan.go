@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -54,10 +55,13 @@ type compactRowView struct {
 	Importing       *importingInfoView `json:"importing,omitempty"`
 	ReplacePaths    [][]any            `json:"replace_paths,omitempty"`
 	// After is an object that is only being made. Diff is what changes of any other, by
-	// path, and Unknown the paths not known until apply.
+	// path, and Unknown the paths not known until apply. Sensitive, of a view asked for
+	// with show_sensitive, is the paths of the secrets among the values: a key of Diff, a
+	// path below one, or a path in After, where "." is all of it.
 	After              any                     `json:"after,omitempty"`
 	Diff               map[string]compactSides `json:"diff,omitempty"`
 	Unknown            []string                `json:"unknown,omitempty"`
+	Sensitive          []string                `json:"sensitive,omitempty"`
 	SensitivityChanges []sensitivityMove       `json:"sensitivity_changes,omitempty"`
 	// LeftOut names the fields the row lost to the view's size, and Changed the
 	// attributes they were of.
@@ -90,10 +94,16 @@ func renderCompactPlan(msg *types.Message, s spinner.Spinner, ss service.Session
 	if !parseContent(msg, &v) {
 		return fallbackLine(msg, s, ss, width)
 	}
-	revealed := asksRevealed(msg)
-	for _, rows := range [][]compactRowView{v.Changes, v.Drift, v.Outputs} {
-		for i := range rows {
-			rows[i].mask(revealed)
+	lists := [][]compactRowView{v.Changes, v.Drift, v.Outputs}
+	named, unsaid := false, false
+	for _, rows := range lists {
+		named = named || slices.ContainsFunc(rows, func(r compactRowView) bool { return len(r.Sensitive) > 0 })
+	}
+	if named || asksRevealed(msg) {
+		for _, rows := range lists {
+			for i := range rows {
+				unsaid = !rows[i].mask(named) || unsaid
+			}
 		}
 	}
 	p := v.Counts
@@ -108,7 +118,16 @@ func renderCompactPlan(msg *types.Message, s spinner.Spinner, ss service.Session
 	if missing > 0 {
 		summary += dot() + styles.WarningStyle.Render(fmt.Sprintf("%d row(s) not listed", missing))
 	}
-	return lineWithDetail(msg, s, ss, summary, v.detail(), width)
+	detail := v.detail()
+	if unsaid {
+		detail = append(unsaidLine(), detail...)
+	}
+	return lineWithDetail(msg, s, ss, summary, detail, width)
+}
+
+// unsaidLine says why values that need not be sensitive are not printed.
+func unsaidLine() []string {
+	return []string{styles.WarningStyle.Render("…(values not shown: the result does not say which are sensitive)")}
 }
 
 // detail is planDocDetail for the compact view: the same sections, in the same order.
@@ -226,15 +245,172 @@ func (r compactRowView) valuesNotListed(indent string) []string {
 	return []string{indent + muted("…(not listed: "+strings.Join(lost, "; ")+")")}
 }
 
-// mask puts the sensitive placeholder over the row's values that the screen may not
-// have, and is the only thing that decides which. In the ordinary view the server has
-// done it. One asked for with show_sensitive has the secrets in the clear and nothing
-// that says which they are, so all of it is taken for sensitive: what is left is which
-// attributes change, without the keys in them, which a sensitive map has too.
-func (r *compactRowView) mask(revealed bool) {
-	if !revealed {
-		return
+// mask puts the sensitive placeholder over the values the screen may not have, of a row
+// that has them in the clear, and is the only thing that decides which. named says that
+// the view names its sensitive values: a row that names none then has none. Where it
+// does not, or names one that is not here, all of the row is taken for sensitive, and
+// mask reports false if that hid anything.
+func (r *compactRowView) mask(named bool) bool {
+	if named && r.maskNamed() {
+		return true
 	}
+	hid := r.After != nil || len(r.Diff) > 0
+	r.maskAll()
+	return !hid
+}
+
+// maskNamed hides the values the row's Sensitive names. In the clear a path goes on into
+// a map that is sensitive as a whole, whose keys are then hidden too, and Sensitive names
+// only what is below. So a key is printed only where another value of its map is in the
+// clear, on the same side of the change: a path ends at the first step into a map, or a
+// list, not known to be open.
+func (r *compactRowView) maskNamed() bool {
+	m := &masker{names: map[string]bool{}, found: map[string]bool{}, open: [2]map[string]bool{{}, {}}}
+	for _, name := range r.Sensitive {
+		m.names[name] = true
+	}
+	after := m.value(afterSide, cmp.Or(r.Name, "."), r.After, 0)
+	diff := make(map[string]compactSides, len(r.Diff))
+	for path, sides := range r.Diff {
+		sides.Before = m.value(beforeSide, path, sides.Before, sides.From)
+		sides.After = m.value(afterSide, path, sides.After, sides.From)
+		diff[path] = sides
+		steps, ok := splitPath(path)
+		if !ok || m.names[path] {
+			continue
+		}
+		for _, side := range sides.present() {
+			for n := range steps {
+				m.open[side][joinPath(steps[:n])] = true
+			}
+		}
+	}
+	if !accounted(r.Sensitive, m.found) {
+		return false
+	}
+
+	// A path that a change of sensitivity names is named without show_sensitive too.
+	told := map[string]bool{}
+	for _, move := range r.SensitivityChanges {
+		if r.Name != "" {
+			move.Path = append([]any{r.Name}, move.Path...)
+		}
+		told[joinPath(move.Path)] = true
+	}
+	hidden := maps.Clone(m.names)
+	for path := range m.names {
+		sides, ok := diff[path]
+		if !ok || told[path] {
+			continue
+		}
+		if end, whole := m.reach(path, sides.present()...); !whole {
+			delete(diff, path)
+			diff[end] = compactSides{Before: sensitiveSentinel, After: sensitiveSentinel}
+			hidden[end] = true
+		}
+	}
+	var unknown []string
+	for _, path := range r.Unknown {
+		end, whole := m.reach(path, afterSide)
+		switch {
+		case whole:
+			unknown = append(unknown, path)
+		case !hidden[end] && !slices.Contains(unknown, end+"[*]"):
+			unknown = append(unknown, end+"[*]") // something in it
+		}
+	}
+	for i, path := range r.ReplacePaths {
+		if end, whole := m.reach(joinPath(path), beforeSide, afterSide); !whole {
+			r.ReplacePaths[i], _ = splitPath(end)
+		}
+	}
+	r.After, r.Diff, r.Unknown = after, diff, unknown
+	return true
+}
+
+const beforeSide, afterSide = 0, 1
+
+// present is the sides that have a value.
+func (s compactSides) present() (sides []int) {
+	if s.Before != nil {
+		sides = append(sides, beforeSide)
+	}
+	if s.After != nil {
+		sides = append(sides, afterSide)
+	}
+	return sides
+}
+
+// accounted reports whether each name is of a value that was found, or of what is in one:
+// a value may be hidden whole on one side of a change, and in part on the other.
+func accounted(names []string, found map[string]bool) bool {
+	return !slices.ContainsFunc(names, func(name string) bool {
+		if found[name] {
+			return false
+		}
+		steps, _ := splitPath(name)
+		for n := range steps {
+			if found[joinPath(steps[:n])] {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// masker hides the values at the paths it is given.
+type masker struct {
+	names, found map[string]bool
+	// open is, for each side, the paths of the maps and lists not hidden themselves.
+	open [2]map[string]bool
+}
+
+// value is v, which stands at path, without what is named. from is the index v's first
+// element has in the list it is a part of.
+func (m *masker) value(side int, path string, v any, from int) any {
+	if m.names[path] {
+		m.found[path] = true
+		if v == nil {
+			return nil
+		}
+		return sensitiveSentinel
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		m.open[side][path] = true
+		out := make(map[string]any, len(x))
+		for k, sub := range x {
+			out[k] = m.value(side, stepPath(path, k), sub, 0)
+		}
+		return out
+	case []any:
+		m.open[side][path] = true
+		out := make([]any, len(x))
+		for i, sub := range x {
+			out[i] = m.value(side, stepPath(path, float64(from+i)), sub, 0)
+		}
+		return out
+	}
+	return v
+}
+
+// reach is a path up to the first step that is not known to be open on one of these
+// sides, and whether that is all of it.
+func (m *masker) reach(path string, sides ...int) (end string, whole bool) {
+	steps, ok := splitPath(path)
+	if !ok {
+		return attributeOf(path), false
+	}
+	n := min(len(steps), 1)
+	for n < len(steps) && slices.ContainsFunc(sides, func(side int) bool { return m.open[side][joinPath(steps[:n])] }) {
+		n++
+	}
+	return joinPath(steps[:n]), n == len(steps)
+}
+
+// maskAll hides every value of the row: what is left is which attributes change, without
+// the keys in them.
+func (r *compactRowView) maskAll() {
 	hide := func(v any) any {
 		if v == nil {
 			return nil
@@ -550,31 +726,38 @@ func splitPath(path string) (steps []any, ok bool) {
 
 // joinPath is splitPath's inverse.
 func joinPath(steps []any) string {
-	if len(steps) == 0 {
-		return "."
-	}
-	var b strings.Builder
+	path := "."
 	for _, step := range steps {
-		switch s := step.(type) {
-		case float64:
-			fmt.Fprintf(&b, "[%s]", strconv.FormatFloat(s, 'f', -1, 64))
-		case string:
-			switch {
-			case strings.ContainsFunc(s, func(r rune) bool { return !isWordRune(r) }) || s == "" || s[0] >= '0' && s[0] <= '9' || s[0] == '-':
-				quoted, _ := json.Marshal(s)
-				fmt.Fprintf(&b, "[%s]", quoted)
-			case b.Len() > 0:
-				b.WriteString("." + s)
-			default:
-				b.WriteString(s)
-			}
-		}
+		path = stepPath(path, step)
 	}
-	return b.String()
+	return path
 }
 
-func isWordRune(r rune) bool {
-	return r == '_' || r == '-' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z'
+// bareKey is a key a path writes without quotes.
+var bareKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*$`)
+
+// stepPath is the path one step below another.
+func stepPath(path string, step any) string {
+	if path == "." {
+		path = ""
+	}
+	switch s := step.(type) {
+	case float64:
+		return path + "[" + strconv.FormatFloat(s, 'f', -1, 64) + "]"
+	case string:
+		if !bareKey.MatchString(s) {
+			var quoted strings.Builder
+			enc := json.NewEncoder(&quoted)
+			enc.SetEscapeHTML(false)
+			_ = enc.Encode(s)
+			return path + "[" + strings.TrimSpace(quoted.String()) + "]"
+		}
+		if path == "" {
+			return s
+		}
+		return path + "." + s
+	}
+	return path
 }
 
 // planRowsView is the rows of a plan at the addresses a show call named, each as the
@@ -585,6 +768,51 @@ type planRowsView struct {
 	Deferred []deferredChangeView `json:"deferred,omitempty"`
 }
 
+// markSensitive adds to a change's masks the paths its row names (its own are only what
+// this copy of a value is marked with). A name that is of no value here marks all of it,
+// and it reports false.
+func (ch *changeView) markSensitive(names []string) bool {
+	found := map[string]bool{}
+	var mark func(path string, v, mask any) any
+	mark = func(path string, v, mask any) any {
+		if v != nil && slices.Contains(names, path) {
+			found[path] = true
+			return true
+		}
+		if maskSensitive(mask) {
+			return mask
+		}
+		switch x := v.(type) {
+		case map[string]any:
+			own, _ := mask.(map[string]any)
+			out := make(map[string]any, len(own))
+			maps.Copy(out, own)
+			for k, sub := range x {
+				if m := mark(stepPath(path, k), sub, own[k]); m != nil {
+					out[k] = m
+				}
+			}
+			return out
+		case []any:
+			own, _ := mask.([]any)
+			out := make([]any, max(len(x), len(own)))
+			copy(out, own)
+			for i, sub := range x {
+				out[i] = mark(stepPath(path, float64(i)), sub, out[i])
+			}
+			return out
+		}
+		return mask
+	}
+	before, after := mark(".", ch.Before, ch.BeforeSensitive), mark(".", ch.After, ch.AfterSensitive)
+	ok := accounted(names, found)
+	if !ok {
+		before, after = true, true
+	}
+	ch.BeforeSensitive, ch.AfterSensitive = before, after
+	return ok
+}
+
 // renderPlanRows renders the rows as the document's own. The tally is of these rows, and
 // one that changes nothing is listed, since it was asked for.
 func renderPlanRows(msg *types.Message, s spinner.Spinner, ss service.SessionStateReader, width int, head string) string {
@@ -592,8 +820,17 @@ func renderPlanRows(msg *types.Message, s spinner.Spinner, ss service.SessionSta
 	if !parseContent(msg, &v) {
 		return fallbackLine(msg, s, ss, width)
 	}
+	var detail []string
+	for _, rows := range [][]resourceChangeView{v.Changes, v.Drift} {
+		for i := range rows {
+			rows[i].Change.annotated = true
+			if len(rows[i].Sensitive) > 0 && !rows[i].Change.markSensitive(rows[i].Sensitive) {
+				detail = unsaidLine()
+			}
+		}
+	}
 	rest := showView{ResourceDrift: v.Drift, DeferredChanges: v.Deferred}
-	detail := append(resourceChangeRows(v.Changes), planDocDetail(rest)...)
+	detail = append(append(detail, resourceChangeRows(v.Changes)...), planDocDetail(rest)...)
 	rest.ResourceChanges = v.Changes
 	return lineWithDetail(msg, s, ss, appendDot(head, planCountsTally(summarizePlanDoc(rest))), detail, width)
 }
