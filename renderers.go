@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"image/color"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -179,11 +180,16 @@ func toolTitle(msg *types.Message) string {
 // a one-line body, wrapped to width with the muted tool-message base style (so it
 // sits like every other tool). The title leads every turf line — styled with the
 // same neutral styles.ToolName cagent's built-in renderers use — so turf tools read
-// as first-class conversation entries with a consistent, English-readable name.
-func line(msg *types.Message, s spinner.Spinner, body string, width int) string {
+// as first-class conversation entries with a consistent, English-readable name. Each of
+// rows goes on a line below it.
+func line(msg *types.Message, s spinner.Spinner, body string, width int, rows ...string) string {
 	content := toolcommon.Icon(msg, s) + styles.ToolName.Render(toolTitle(msg))
 	if body != "" {
 		content += " " + body
+	}
+	content = hang(content, width)
+	for _, r := range rows {
+		content += "\n" + hang("    "+r, width)
 	}
 	return styles.RenderComposite(styles.ToolMessageStyle.Width(width), content)
 }
@@ -192,15 +198,10 @@ func line(msg *types.Message, s spinner.Spinner, body string, width int) string 
 // has expanded tool output (Ctrl+O). detail lines are already styled strings; a
 // line may carry leading spaces to nest beneath a section header.
 func lineWithDetail(msg *types.Message, s spinner.Spinner, ss service.SessionStateReader, summary string, detail []string, width int) string {
-	if ss.HideToolResults() || len(detail) == 0 {
-		return line(msg, s, summary, width)
+	if ss.HideToolResults() {
+		detail = nil
 	}
-	var b strings.Builder
-	b.WriteString(summary)
-	for _, d := range detail {
-		b.WriteString("\n    " + d)
-	}
-	return line(msg, s, b.String(), width)
+	return line(msg, s, summary, width, detail...)
 }
 
 // errorLine renders a failed tool call, surfacing the framework's error text
@@ -220,7 +221,7 @@ func errorLine(msg *types.Message, s spinner.Spinner, ss service.SessionStateRea
 	if t := errorTarget(msg); t != "" {
 		targetSeg = addr(t) + dot()
 	}
-	text := strings.TrimSpace(msg.Content)
+	text := strings.TrimSpace(cleanText(msg.Content))
 	if text == "" {
 		return line(msg, s, targetSeg+styles.ErrorStyle.Render("failed"), width), true
 	}
@@ -236,7 +237,7 @@ func errorLine(msg *types.Message, s spinner.Spinner, ss service.SessionStateRea
 		return line(msg, s, targetSeg+styles.ToolErrorMessageStyle.Render(flat), width), true
 	}
 	// Expanded: the full error, wrapped across lines by line()'s width styling.
-	return line(msg, s, targetSeg+styles.ToolErrorMessageStyle.Render(text), width), true
+	return line(msg, s, targetSeg+message(styles.ToolErrorMessageStyle, text), width), true
 }
 
 // fallbackLine is the standard post-parseContent fallback: the framework's error
@@ -271,7 +272,11 @@ func parseContent[T any](msg *types.Message, v *T) bool {
 	if running(msg) || msg.Content == "" {
 		return false
 	}
-	return json.Unmarshal([]byte(msg.Content), v) == nil
+	if json.Unmarshal([]byte(msg.Content), v) != nil {
+		return false
+	}
+	cleanStrings(reflect.ValueOf(v))
+	return true
 }
 
 // argString reads one request argument as display text. A list of strings (taint's
@@ -283,7 +288,7 @@ func argString(msg *types.Message, key string) string {
 	}
 	switch v := m[key].(type) {
 	case string:
-		return v
+		return printable(v)
 	case []any:
 		parts := make([]string, 0, len(v))
 		for _, e := range v {
@@ -291,7 +296,7 @@ func argString(msg *types.Message, key string) string {
 			if !ok {
 				return ""
 			}
-			parts = append(parts, str)
+			parts = append(parts, printable(str))
 		}
 		return strings.Join(parts, ", ")
 	}
@@ -359,14 +364,14 @@ func colored(s string, c color.Color) string {
 	return styles.BaseStyle.Foreground(c).Render(s)
 }
 func muted(s string) string   { return styles.MutedStyle.Render(s) }
-func addr(s string) string    { return bold(s, styles.Highlight) }
-func keyword(s string) string { return bold(s, styles.Accent) }
+func addr(s string) string    { return bold(printable(s), styles.Highlight) }
+func keyword(s string) string { return bold(printable(s), styles.Accent) }
 func dot() string             { return muted(" · ") }
 
 // providerName styles a provider name or alias identifier — Highlight-colored but
 // non-bold, so it reads as target-related metadata without competing with addr()
 // (bold Highlight) on the same line.
-func providerName(s string) string { return colored(s, styles.Highlight) }
+func providerName(s string) string { return colored(printable(s), styles.Highlight) }
 
 // section returns a muted "<label>:" header line for the detail unfold.
 func section(label string) string { return muted(label + ":") }
@@ -381,12 +386,12 @@ func section(label string) string { return muted(label + ":") }
 const maxDiffLines = 60
 
 func attrDiff(before, after map[string]any, beforeMask, afterMask any, indent string) []string {
-	return attrDiffNoted(before, after, beforeMask, afterMask, sensitivityMoves(before, after, beforeMask, afterMask, nil), indent)
+	return attrDiffNoted(before, after, beforeMask, afterMask, sensitivityMoves(before, after, beforeMask, afterMask, nil), false, indent)
 }
 
 // attrDiffNoted is attrDiff for a change whose moves of sensitivity are already known:
 // the server's own account of them, which can say that a value it withheld is unchanged.
-func attrDiffNoted(before, after map[string]any, beforeMask, afterMask any, moves []sensitivityMove, indent string) []string {
+func attrDiffNoted(before, after map[string]any, beforeMask, afterMask any, moves []sensitivityMove, bothShapes bool, indent string) []string {
 	movesOf := map[string][]sensitivityMove{}
 	for _, m := range moves {
 		if len(m.Path) == 0 {
@@ -412,7 +417,7 @@ func attrDiffNoted(before, after map[string]any, beforeMask, afterMask any, move
 		}
 		changed = append(changed, k)
 	}
-	w := maxKeyWidth(changed)
+	heads := keyHeads(changed)
 	var out []string
 	for i, k := range changed {
 		if len(out) >= maxDiffLines {
@@ -423,7 +428,7 @@ func attrDiffNoted(before, after map[string]any, beforeMask, afterMask any, move
 		// What either side calls sensitive is printed on neither. Where the two
 		// disagree the values may well be the same one.
 		bm, am := joinMasks(bv, av, maskKey(beforeMask, k), maskKey(afterMask, k))
-		head := muted(padRight(k, w) + " = ")
+		head := heads[i]
 		inside := movesOf[k]
 		if len(inside) == 1 && len(inside[0].Path) == 1 && maskSensitive(am) {
 			// The attribute as a whole becomes sensitive, or stops being so.
@@ -449,6 +454,9 @@ func attrDiffNoted(before, after map[string]any, beforeMask, afterMask any, move
 			// sensitive *collection* reads so too, rather than expanding and losing
 			// the arrow.
 			out = append(out, indent+bold("~", styles.Accent)+" "+head+muted(maskedVal(bv, bm))+muted(" → ")+colored(maskedVal(av, am), styles.Accent))
+		case bothShapes && anotherShape(bv, av):
+			out = append(out, renderValue(bold("-", styles.Error), head, bv, bm, indent, styles.Error)...)
+			out = append(out, renderValue(bold("+", styles.Success), head, av, am, indent, styles.Success)...)
 		default:
 			// A collection changed: mark the header and expand the new value. A full
 			// per-line recursive sub-diff (mixed +/-/~ inside the block) is a deliberate
@@ -479,10 +487,10 @@ func kvLines(m map[string]any, indent string, max int) []string {
 // it (a state resource's values, a state document's). A nil mask is the plain view.
 func kvLinesMasked(m map[string]any, mask any, indent string, max int) []string {
 	keys := nonNilKeys(m)
-	w := maxKeyWidth(keys)
+	heads := keyHeads(keys)
 	var out []string
-	for _, k := range keys {
-		out = append(out, renderValue("", muted(padRight(k, w)+" = "), m[k], maskKey(mask, k), indent, styles.Highlight)...)
+	for i, k := range keys {
+		out = append(out, renderValue("", heads[i], m[k], maskKey(mask, k), indent, styles.Highlight)...)
 	}
 	return capLines(out, indent, max)
 }
@@ -559,11 +567,11 @@ func renderMap(marker, head string, m map[string]any, mask any, indent string, c
 	if len(keys) == 0 {
 		return []string{indent + markerPrefix(marker) + head + muted("{}")}
 	}
-	w := maxKeyWidth(keys)
+	heads := keyHeads(keys)
 	child := childIndent(indent, marker)
 	out := []string{indent + markerPrefix(marker) + head + muted("{")}
-	for _, k := range keys {
-		out = append(out, renderValue(marker, muted(padRight(k, w)+" = "), m[k], maskKey(mask, k), child, c)...)
+	for i, k := range keys {
+		out = append(out, renderValue(marker, heads[i], m[k], maskKey(mask, k), child, c)...)
 	}
 	return append(out, closeIndent(indent, marker)+muted("}"))
 }
@@ -620,15 +628,17 @@ func nonNilKeys(m map[string]any) []string {
 	return keys
 }
 
-// maxKeyWidth is the longest key length in keys, used to =-align a block.
-func maxKeyWidth(keys []string) int {
-	w := 0
-	for _, k := range keys {
-		if len(k) > w {
-			w = len(k)
-		}
+// keyHeads is what each key's line leads with, "key = ", =-aligned within the block.
+func keyHeads(keys []string) []string {
+	heads, w := make([]string, len(keys)), 0
+	for i, k := range keys {
+		heads[i] = keyName(k)
+		w = max(w, len(heads[i]))
 	}
-	return w
+	for i, k := range heads {
+		heads[i] = muted(padRight(k, w) + " = ")
+	}
+	return heads
 }
 
 // padRight pads s with trailing spaces to width (for =-alignment within a block).
@@ -770,7 +780,7 @@ func fmtVal(v any) string {
 		return strconv.FormatFloat(x, 'f', -1, 64)
 	default:
 		b, _ := json.Marshal(x)
-		return truncateStr(string(b), 160)
+		return truncateStr(printable(string(b)), 160)
 	}
 }
 
@@ -844,7 +854,7 @@ func (i *importingInfoView) adoptNote() string {
 	case i == nil:
 		return ""
 	case i.ID != "":
-		return "adopt id=" + i.ID
+		return "adopt id=" + printable(i.ID)
 	case len(i.Identity) > 0:
 		return "adopt identity"
 	default:
@@ -872,7 +882,7 @@ func planRowAddr(address, deposedKey string) string {
 //
 // The result carries counts, not resource changes: the per-resource plan is the
 // round's plan resource (plan.uri), which the timeline does not read. show reads
-// that document and renders its rows.
+// that document and renders its rows. An apply's progress is by address.
 //
 // A convergence that ended any way but converged (failed, stalled, exhausted,
 // declined, stale, cancelled, error, detached) arrives as an MCP error that still carries
@@ -890,10 +900,10 @@ type convergenceView struct {
 	Kind string `json:"kind"`
 	// Outcome is awaiting_plan (a round waits at its plan gate for turf_plan),
 	// awaiting_approval or awaiting_actions while paused; planning or applying when
-	// the call returned at the server's deadline with the convergence still running;
-	// otherwise how it ended (converged, stalled, exhausted, failed, declined, stale,
-	// cancelled, error, detached). A cancel of a convergence nobody follows reports
-	// the driver's word.
+	// the call returned with the convergence still running (at the server's deadline,
+	// or in an apply sooner, with what landed); otherwise how it ended (converged,
+	// stalled, exhausted, failed, declined, stale, cancelled, error, detached). A
+	// cancel of a convergence nobody follows reports the driver's word.
 	Outcome string `json:"outcome"`
 	// Round is the round at the gate, or the one running; Plan and ExpiresAt are
 	// set at an approval point. Planfile is set on a planned ending (a start verb
@@ -912,17 +922,37 @@ type convergenceView struct {
 	// ActionRequests are the turf actions waiting on the agent at awaiting_actions,
 	// which its next apply answers by key; Refused names the answers an apply sent
 	// that were not taken, each request still open.
-	ActionRequests []actionRequestView     `json:"action_requests,omitempty"`
-	Refused        map[string]string       `json:"refused,omitempty"`
-	Rounds         []roundView             `json:"rounds"`
-	Outputs        *convergenceOutputsView `json:"outputs,omitempty"`
-	Error          string                  `json:"error,omitempty"`
+	ActionRequests []actionRequestView `json:"action_requests,omitempty"`
+	Refused        map[string]string   `json:"refused,omitempty" text:"lines"`
+	// Progress is how a round's apply is going, or in the first result after it, how
+	// it went (1.8). Rounds counts it too, live.
+	Progress *progressView           `json:"progress,omitempty"`
+	Rounds   []roundView             `json:"rounds"`
+	Outputs  *convergenceOutputsView `json:"outputs,omitempty"`
+	Error    string                  `json:"error,omitempty" text:"lines"`
 	// ConsoleURL is the round's page in the Turf console (the workspace's once
 	// the convergence is over), when the server knows a console: the one link
 	// in the result that is the reader's, so the expansion shows it first.
 	ConsoleURL string `json:"console_url,omitempty"`
 	// The result's note and next are not read: they are the server's guidance
 	// to the agent (what to call next, and with what), not the user's to read.
+}
+
+// progressView is a round's apply by address, a replacement being one and an action
+// counted in Done and Total alone. Landed is what finished since the last result: each
+// address is in one result, so printing it repeats nothing. Running and Failed are as
+// they stand. The server names some of each list and counts the rest.
+type progressView struct {
+	Round          int      `json:"round"`
+	Done           int      `json:"done"`
+	Total          int      `json:"total"`
+	Landed         []string `json:"landed,omitempty"`
+	LandedOmitted  int      `json:"landed_omitted,omitempty"`
+	Running        []string `json:"running,omitempty"`
+	RunningOmitted int      `json:"running_omitted,omitempty"`
+	Failed         []string `json:"failed,omitempty"`
+	FailedOmitted  int      `json:"failed_omitted,omitempty"`
+	Skipped        int      `json:"skipped,omitempty"`
 }
 
 // planfileView is a planfile as a planned result names it: its ref (the planned
@@ -1004,6 +1034,12 @@ type vendedPlanView struct {
 	Outputs         int              `json:"outputs,omitempty"`
 	Invocations     []invocationView `json:"invocations,omitempty"`
 	Errored         bool             `json:"errored,omitempty"`
+	// Moved counts the objects a move gives another address: show's compact view alone
+	// has it.
+	Moved int `json:"moved,omitempty"`
+
+	// unlisted counts the invocations that are not among Invocations.
+	unlisted int
 }
 
 // invocationView is one action invocation a plan schedules. Caller and Event are
@@ -1028,8 +1064,8 @@ type actionRequestView struct {
 	Caller     string          `json:"caller,omitempty"`
 	Event      string          `json:"event"`
 	OnFailure  string          `json:"on_failure"`
-	IfFailed   string          `json:"if_failed"`
-	Prompt     string          `json:"prompt"`
+	IfFailed   string          `json:"if_failed" text:"lines"`
+	Prompt     string          `json:"prompt" text:"lines"`
 	Inputs     json.RawMessage `json:"inputs,omitempty"`
 }
 
@@ -1038,41 +1074,45 @@ type actionRequestView struct {
 // cancelled or error), how its plan was approved (asked, auto, unneeded), and what
 // its apply did.
 type roundView struct {
-	Round     int    `json:"round"`
-	Status    string `json:"status"`
-	Approval  string `json:"approval,omitempty"`
-	Planned   int    `json:"planned"`
-	Deferred  int    `json:"deferred"`
-	Applied   int    `json:"applied"`
-	Drift     int    `json:"drift,omitempty"`
-	Failed    int    `json:"failed,omitempty"`
-	Skipped   int    `json:"skipped,omitempty"`
-	Cancelled int    `json:"cancelled,omitempty"`
-	Invoked   int    `json:"invoked,omitempty"`
-	Failures  []struct {
-		Address string `json:"address"`
-		Error   string `json:"error"`
-	} `json:"failures,omitempty"`
+	Round     int                `json:"round"`
+	Status    string             `json:"status"`
+	Approval  string             `json:"approval,omitempty"`
+	Planned   int                `json:"planned"`
+	Deferred  int                `json:"deferred"`
+	Applied   int                `json:"applied"`
+	Drift     int                `json:"drift,omitempty"`
+	Failed    int                `json:"failed,omitempty"`
+	Skipped   int                `json:"skipped,omitempty"`
+	Cancelled int                `json:"cancelled,omitempty"`
+	Invoked   int                `json:"invoked,omitempty"`
+	Failures  []roundFailureView `json:"failures,omitempty"`
 	// Actions are the invocations that did not simply succeed (a plain success is
 	// only counted, in Invoked); ActionsOmitted counts the ones past the engine's
 	// bound.
 	Actions        []actionOutcomeView `json:"actions,omitempty"`
 	ActionsOmitted int                 `json:"actions_omitted,omitempty"`
-	Diagnostics    []string            `json:"diagnostics,omitempty"`
-	Warnings       []string            `json:"warnings,omitempty"`
+	Diagnostics    []string            `json:"diagnostics,omitempty" text:"lines"`
+	Warnings       []string            `json:"warnings,omitempty" text:"lines"`
 	// CheckFailures are the rules that failed the run. Checks is what every check
 	// said, a false check block included, which fails nothing: the plan's reading
 	// until the round applies, then the round's.
-	CheckFailures []string    `json:"check_failures,omitempty"`
+	CheckFailures []string    `json:"check_failures,omitempty" text:"lines"`
 	Checks        *checksView `json:"checks,omitempty"`
-	CancelCause   string      `json:"cancel_cause,omitempty"`
+	CancelCause   string      `json:"cancel_cause,omitempty" text:"lines"`
 	// DeclineReason is why the round's plan was declined at its approval point, in
 	// the words of whoever declined it (the convergence ends declined).
-	DeclineReason string `json:"decline_reason,omitempty"`
+	DeclineReason string `json:"decline_reason,omitempty" text:"lines"`
 	// StaleReason says how the configuration moved after the round's plan, which
 	// is why its approved plan was never applied (the convergence ends stale).
-	StaleReason string `json:"stale_reason,omitempty"`
-	Error       string `json:"error,omitempty"`
+	StaleReason string `json:"stale_reason,omitempty" text:"lines"`
+	Error       string `json:"error,omitempty" text:"lines"`
+
+	progress *progressView // the result's, on the round it is of
+}
+
+type roundFailureView struct {
+	Address string `json:"address"`
+	Error   string `json:"error" text:"lines"`
 }
 
 // checksView is a round's check results: the counts, and the objects that did not
@@ -1097,7 +1137,7 @@ type checksView struct {
 type checkOutcomeView struct {
 	Address         string   `json:"address"`
 	Status          string   `json:"status"`
-	Messages        []string `json:"messages,omitempty"`
+	Messages        []string `json:"messages,omitempty" text:"lines"`
 	MessagesOmitted int      `json:"messages_omitted,omitempty"`
 	Reason          string   `json:"reason,omitempty"`
 }
@@ -1112,8 +1152,8 @@ type actionOutcomeView struct {
 	Event         string   `json:"event,omitempty"`
 	Status        string   `json:"status"`
 	OnFailure     string   `json:"on_failure,omitempty"`
-	Detail        string   `json:"detail,omitempty"`
-	Warnings      []string `json:"warnings,omitempty"`
+	Detail        string   `json:"detail,omitempty" text:"lines"`
+	Warnings      []string `json:"warnings,omitempty" text:"lines"`
 	CallerTainted bool     `json:"caller_tainted,omitempty"`
 }
 
@@ -1203,7 +1243,7 @@ func convergenceSummary(msg *types.Message, c convergenceView) string {
 		if c.Cancelling {
 			summary = appendDot(summary, muted("cancelling"))
 		}
-		return summary + refusedSegment(c)
+		return summary + progressSegment(c) + refusedSegment(c)
 	case "awaiting_approval":
 		if c.Round > 0 {
 			summary = appendDot(summary, muted(fmt.Sprintf("round %d", c.Round)))
@@ -1217,7 +1257,7 @@ func convergenceSummary(msg *types.Message, c convergenceView) string {
 			summary = appendDot(summary, muted(fmt.Sprintf("round %d", c.Round)))
 		}
 		summary = appendDot(summary, bold(fmt.Sprintf("awaiting %d action(s)", len(c.ActionRequests)), styles.Warning))
-		return summary + refusedSegment(c)
+		return summary + progressSegment(c) + refusedSegment(c)
 	}
 	// Past the gates and the running stages named above, the result's own
 	// word on whether the convergence ended decides the shape: a stage this
@@ -1267,6 +1307,55 @@ func convergenceSummary(msg *types.Message, c convergenceView) string {
 		summary += dot() + styles.ErrorStyle.Render(fmt.Sprintf("%d failed", t.failed))
 	}
 	return summary + refusedSegment(c)
+}
+
+// progressSegment counts how far the round at hand's apply is.
+func progressSegment(c convergenceView) string {
+	p := c.Progress
+	if p == nil || p.Round != c.Round {
+		return ""
+	}
+	out := dot() + muted(fmt.Sprintf("%d of %d done", p.Done, p.Total))
+	if n := len(p.Failed) + p.FailedOmitted; n > 0 {
+		out += dot() + styles.ErrorStyle.Render(fmt.Sprintf("%d failed", n))
+	}
+	if p.Skipped > 0 {
+		out += dot() + muted(fmt.Sprintf("%d skipped", p.Skipped))
+	}
+	return out
+}
+
+// progressLines names what landed since the last result, what is running, and what
+// failed and is not already printed with its message.
+func progressLines(p progressView, printed []roundFailureView) []string {
+	var out []string
+	named := func(label string, addresses []string, omitted int) {
+		if len(addresses)+omitted == 0 {
+			return
+		}
+		row := "    " + muted(label+" ") + addr(strings.Join(addresses, ", "))
+		if omitted > 0 {
+			row += muted(fmt.Sprintf(" …(+%d more)", omitted))
+		}
+		out = append(out, row)
+	}
+	said := map[string]bool{}
+	for _, f := range printed {
+		said[f.Address] = true
+	}
+	more := len(p.Failed) + p.FailedOmitted - len(said)
+	for _, a := range p.Failed {
+		if !said[a] {
+			more--
+			out = append(out, "    "+styles.ErrorStyle.Render("✗ ")+addr(a))
+		}
+	}
+	if more > 0 {
+		out = append(out, "    "+styles.ErrorStyle.Render("✗ ")+muted(fmt.Sprintf("…(+%d more)", more)))
+	}
+	named("landed", p.Landed, p.LandedOmitted)
+	named("running", p.Running, p.RunningOmitted)
+	return out
 }
 
 // refusedSegment counts the action results the last apply sent that were not taken.
@@ -1325,12 +1414,15 @@ func convergenceDetail(c convergenceView) []string {
 	if orphans := orphanRefusals(c); len(orphans) > 0 {
 		detail = append(detail, section("refused"))
 		for _, key := range orphans {
-			detail = append(detail, "  "+addr(key)+muted(": ")+styles.ErrorStyle.Render(c.Refused[key]))
+			detail = append(detail, "  "+addr(key)+muted(": ")+message(styles.ErrorStyle, c.Refused[key]))
 		}
 	}
 	if len(c.Rounds) > 0 {
 		detail = append(detail, section("rounds"))
 		for _, r := range c.Rounds {
+			if p := c.Progress; p != nil && p.Round == r.Round {
+				r.progress = p
+			}
 			detail = append(detail, roundLines(r)...)
 		}
 	}
@@ -1344,7 +1436,7 @@ func convergenceDetail(c convergenceView) []string {
 		}
 	}
 	if c.Error != "" {
-		detail = append(detail, styles.ToolErrorMessageStyle.Render(c.Error))
+		detail = append(detail, message(styles.ToolErrorMessageStyle, c.Error))
 	}
 	return detail
 }
@@ -1378,23 +1470,23 @@ func actionRequestLines(r actionRequestView, refused string) []string {
 	}
 	out := []string{head}
 	if r.Prompt != "" {
-		out = append(out, "    "+r.Prompt)
+		out = append(out, "    "+message(styles.NoStyle, r.Prompt))
 	}
 	if r.IfFailed != "" {
-		out = append(out, "    "+muted("if it fails: "+r.IfFailed))
+		out = append(out, "    "+muted("if it fails: ")+message(styles.MutedStyle, r.IfFailed))
 	}
 	var inputs map[string]any
 	if len(r.Inputs) > 0 && json.Unmarshal(r.Inputs, &inputs) == nil && len(inputs) > 0 {
 		out = append(out, kvLines(inputs, "    ", 12)...)
 	}
 	if refused != "" {
-		out = append(out, "    "+styles.ErrorStyle.Render("refused: "+refused))
+		out = append(out, "    "+styles.ErrorStyle.Render("refused: ")+message(styles.ErrorStyle, refused))
 	}
 	return out
 }
 
-// roundLines renders one round: its status and counts, then what went wrong or
-// warned in it.
+// roundLines renders one round: its status and counts, then what failed, how its apply
+// is going (progressLines), and what else went wrong or warned in it.
 func roundLines(r roundView) []string {
 	row := "  " + muted(fmt.Sprintf("round %d", r.Round)) + dot() + bold(roundStatusWord(r.Status), roundStatusColor(r.Status))
 	counts := []string{}
@@ -1429,7 +1521,10 @@ func roundLines(r roundView) []string {
 	}
 	out := []string{row}
 	for _, f := range r.Failures {
-		out = append(out, "    "+styles.ErrorStyle.Render("✗ ")+addr(f.Address)+muted(": ")+styles.ToolErrorMessageStyle.Render(f.Error))
+		out = append(out, "    "+styles.ErrorStyle.Render("✗ ")+addr(f.Address)+muted(": ")+message(styles.ToolErrorMessageStyle, f.Error))
+	}
+	if r.progress != nil {
+		out = append(out, progressLines(*r.progress, r.Failures)...)
 	}
 	for _, a := range r.Actions {
 		word, col := actionVerdict(a)
@@ -1443,37 +1538,37 @@ func roundLines(r roundView) []string {
 		}
 		row += dot() + bold(word, col)
 		if a.Detail != "" {
-			row += muted(": ") + styles.ToolErrorMessageStyle.Render(a.Detail)
+			row += muted(": ") + message(styles.ToolErrorMessageStyle, a.Detail)
 		}
 		out = append(out, row)
 		for _, w := range a.Warnings {
-			out = append(out, "      "+styles.WarningStyle.Render("⚠ "+w))
+			out = append(out, "      "+warning(w))
 		}
 	}
 	if r.ActionsOmitted > 0 {
 		out = append(out, "    "+muted(fmt.Sprintf("…(+%d more actions)", r.ActionsOmitted)))
 	}
 	for _, f := range r.CheckFailures {
-		out = append(out, "    "+styles.ErrorStyle.Render("failed the run: "+f))
+		out = append(out, "    "+styles.ErrorStyle.Render("failed the run: ")+message(styles.ErrorStyle, f))
 	}
 	out = append(out, checkLines(r.Checks)...)
 	for _, w := range sameReading(r.Warnings, r.Checks) {
-		out = append(out, "    "+styles.WarningStyle.Render("⚠ "+w))
+		out = append(out, "    "+warning(w))
 	}
 	for _, d := range planLines(r.Diagnostics, r.Checks) {
-		out = append(out, "    "+muted(d))
+		out = append(out, "    "+message(styles.MutedStyle, d))
 	}
 	if r.CancelCause != "" {
-		out = append(out, "    "+muted("cancelled: "+r.CancelCause))
+		out = append(out, "    "+muted("cancelled: ")+message(styles.MutedStyle, r.CancelCause))
 	}
 	if r.DeclineReason != "" {
-		out = append(out, "    "+muted("declined: "+r.DeclineReason))
+		out = append(out, "    "+muted("declined: ")+message(styles.MutedStyle, r.DeclineReason))
 	}
 	if r.StaleReason != "" {
-		out = append(out, "    "+muted("stale: "+r.StaleReason))
+		out = append(out, "    "+muted("stale: ")+message(styles.MutedStyle, r.StaleReason))
 	}
 	if r.Error != "" {
-		out = append(out, "    "+styles.ToolErrorMessageStyle.Render(r.Error))
+		out = append(out, "    "+message(styles.ToolErrorMessageStyle, r.Error))
 	}
 	return out
 }
@@ -1546,7 +1641,7 @@ func checkOutcomeRows(c *checksView, indent string) []string {
 func messagesWords(messages []string, omitted int) string {
 	var out string
 	if len(messages) > 0 {
-		out = muted(": ") + strings.Join(messages, "; ")
+		out = muted(": ") + message(styles.NoStyle, strings.Join(messages, "; "))
 	}
 	if omitted > 0 {
 		out += muted(fmt.Sprintf(" (+%d more)", omitted))
@@ -1642,7 +1737,10 @@ func listedChecks(c *checksView) map[string]checkOutcomeView {
 // replace inside both + and -, as Terraform's plan summary counts it) followed by the
 // segments OpenTofu's summary would add — import, forget — and the convergence's own:
 // deferred work, drift, output changes, invocations. "no changes" when nothing moves.
-func planCountsTally(p vendedPlanView) string {
+func planCountsTally(p vendedPlanView) string { return planTally(p, "no changes") }
+
+// planTally is planCountsTally with the words for a plan that moves nothing.
+func planTally(p vendedPlanView, none string) string {
 	var buckets []string
 	if p.Add > 0 {
 		buckets = append(buckets, bold(fmt.Sprintf("+%d", p.Add), styles.Success))
@@ -1666,26 +1764,29 @@ func planCountsTally(p vendedPlanView) string {
 	if p.Forget > 0 {
 		out = appendDot(out, colored(fmt.Sprintf("%d to forget", p.Forget), styles.Highlight))
 	}
+	if p.Moved > 0 {
+		out = appendDot(out, colored(fmt.Sprintf("%d to move", p.Moved), styles.Highlight))
+	}
 	if p.Read > 0 {
 		out = appendDot(out, muted(fmt.Sprintf("%d to read", p.Read)))
 	}
-	if n := len(p.Invocations); n > 0 {
+	if n := len(p.Invocations) + p.unlisted; n > 0 {
 		out = appendDot(out, colored(fmt.Sprintf("%d to invoke", n), styles.Accent))
 	}
-	if out == "" {
-		out = muted("no changes")
+	if out == "" && none != "" {
+		out = muted(none)
 	}
 	if p.Deferred > 0 {
-		out += dot() + styles.WarningStyle.Render(fmt.Sprintf("%d deferred", p.Deferred))
+		out = appendDot(out, styles.WarningStyle.Render(fmt.Sprintf("%d deferred", p.Deferred)))
 	}
 	if p.Drift > 0 {
-		out += dot() + styles.WarningStyle.Render(fmt.Sprintf("%d drifted", p.Drift))
+		out = appendDot(out, styles.WarningStyle.Render(fmt.Sprintf("%d drifted", p.Drift)))
 	}
 	if p.Outputs > 0 {
-		out += dot() + muted(fmt.Sprintf("%d output change(s)", p.Outputs))
+		out = appendDot(out, muted(fmt.Sprintf("%d output change(s)", p.Outputs)))
 	}
 	if p.Errored {
-		out += dot() + styles.ErrorStyle.Render("errored")
+		out = appendDot(out, styles.ErrorStyle.Render("errored"))
 	}
 	return out
 }
@@ -1786,6 +1887,7 @@ func actionVerdict(a actionOutcomeView) (string, color.Color) {
 // triggerPhrase says what fired an invocation: "<event> of <caller>" for a trigger,
 // "invoked directly" for an action run on its own (invoke).
 func triggerPhrase(event, caller string) string {
+	caller = printable(caller)
 	switch {
 	case event == "" || event == "invoke":
 		if caller != "" {
@@ -1839,15 +1941,19 @@ func shortDigest(d string) string {
 
 // --- turf_show ----------------------------------------------------------------
 //
-// show returns OpenTofu's own json-format document — a round's plan, exactly as
-// `tofu show -json` prints it, or the workspace's state — redacted by the server
-// (sensitive values read "__cty_sensitive__", the *_sensitive shadows kept). It is
-// the one surface that carries the per-resource plan, so this renderer is where the
-// attribute diffs live: each change as a header in Terraform's glyph idiom, then its
-// before → after diff, with the document's own after_unknown overlaid so a pending
-// attribute reads "(known after apply)".
+// show returns a round's plan or the workspace's state, redacted by the server
+// (sensitive values read "__cty_sensitive__"). A plan is OpenTofu's own json-format
+// document, exactly as `tofu show -json` prints it, with full: true and from a server
+// before 1.8; by default it is the server's compact view of one, and with address the
+// document's rows there (compactplan.go renders those two, to the same look). It is the
+// one surface that carries the per-resource plan, so this renderer is where the attribute
+// diffs live: each change as a header in Terraform's glyph idiom, then its before → after
+// diff, with the document's own after_unknown overlaid so a pending attribute reads
+// "(known after apply)".
 
 type showView struct {
+	// View names a view of a plan that is not the document; absent on the document.
+	View string `json:"view,omitempty"`
 	// PlannedValues is present on every plan document, changes or not; a state
 	// document has Values instead.
 	PlannedValues     json.RawMessage       `json:"planned_values,omitempty"`
@@ -1868,6 +1974,9 @@ type resourceChangeView struct {
 	Deposed      string     `json:"deposed,omitempty"`
 	ActionReason string     `json:"action_reason,omitempty"`
 	Change       changeView `json:"change"`
+	// Sensitive is, on a row of show's address view asked for with show_sensitive, the
+	// paths of the secrets in the change's two sides (markSensitive).
+	Sensitive []string `json:"sensitive,omitempty" text:"raw"`
 }
 
 type changeView struct {
@@ -1884,20 +1993,33 @@ type changeView struct {
 	// A document read with show_sensitive has neither.
 	SensitivityChanges []sensitivityMove `json:"sensitivity_changes,omitempty"`
 	SensitivityOnly    bool              `json:"sensitivity_only,omitempty"`
+
+	// The two sides of the resource's identity, read for a row of the address view.
+	BeforeIdentity any `json:"before_identity,omitempty"`
+	AfterIdentity  any `json:"after_identity,omitempty"`
+
+	// annotated is a row of the address view: without SensitivityChanges it has none.
+	annotated bool
 }
 
 // moves is the change's moves of sensitivity: the document's account, or what its masks
 // say. after is the change's After with its unknowns overlaid.
 func (ch changeView) moves(after any) []sensitivityMove {
-	if len(ch.SensitivityChanges) > 0 {
+	if len(ch.SensitivityChanges) > 0 || ch.annotated {
 		return ch.SensitivityChanges
 	}
 	return sensitivityMoves(ch.Before, after, ch.BeforeSensitive, ch.AfterSensitive, nil)
 }
 
+// movesIdentity reports whether an update of a row at an address changes the resource's
+// identity, by the compact view's own rule.
+func (ch changeView) movesIdentity() bool {
+	return ch.annotated && ch.AfterIdentity != nil && strings.Join(ch.Actions, ",") == "update" && !jsonEqual(ch.BeforeIdentity, ch.AfterIdentity)
+}
+
 // sensitivityOnly reports whether an update changes what is sensitive and no value.
 func (ch changeView) sensitivityOnly() bool {
-	if len(ch.SensitivityChanges) > 0 {
+	if len(ch.SensitivityChanges) > 0 || ch.annotated {
 		return ch.SensitivityOnly
 	}
 	after := withUnknowns(ch.After, ch.AfterUnknown)
@@ -1953,6 +2075,16 @@ func renderShow(msg *types.Message, s spinner.Spinner, ss service.SessionStateRe
 	if argString(msg, "what") == "state" || (v.Values != nil && v.PlannedValues == nil) {
 		return renderStateDoc(msg, s, ss, width, head, v)
 	}
+	switch v.View {
+	case "":
+	case "compact":
+		return renderCompactPlan(msg, s, ss, width, head)
+	case "address":
+		return renderPlanRows(msg, s, ss, width, head)
+	default:
+		// A newer server's view: read as the document it would say "no changes".
+		return line(msg, s, head, width)
+	}
 	p := summarizePlanDoc(v)
 	summary := appendDot(head, planCountsTally(p))
 	return lineWithDetail(msg, s, ss, summary, planDocDetail(v), width)
@@ -1969,13 +2101,17 @@ func showHead(msg *types.Message) string {
 	if pf := argString(msg, "planfile"); pf != "" {
 		// A planfile is the planned round, named by its ref; convergence_id
 		// and round are not read beside it.
-		return head + dot() + muted("planfile ") + addr(pf)
+		head += dot() + muted("planfile ") + addr(pf)
+	} else {
+		if id := argString(msg, "convergence_id"); id != "" {
+			head += dot() + addr(id)
+		}
+		if n := argInt(msg, "round"); n > 0 {
+			head += dot() + muted(fmt.Sprintf("round %d", n))
+		}
 	}
-	if id := argString(msg, "convergence_id"); id != "" {
-		head += dot() + addr(id)
-	}
-	if n := argInt(msg, "round"); n > 0 {
-		head += dot() + muted(fmt.Sprintf("round %d", n))
+	if a := argString(msg, "address"); a != "" {
+		head += dot() + addr(truncateStr(a, 80))
 	}
 	return head
 }
@@ -2063,34 +2199,22 @@ func planDocDetail(v showView) []string {
 			rows = append(rows, rc)
 		}
 	}
-	const maxRows = 25
-	for i, rc := range rows {
-		if i == maxRows {
-			detail = append(detail, muted(fmt.Sprintf("…(+%d more resource changes)", len(rows)-maxRows)))
-			break
-		}
-		detail = append(detail, resourceChangeHeader(rc, ""))
-		detail = append(detail, resourceChangeDiff(rc.Change, "  ")...)
-	}
+	detail = append(detail, resourceChangeRows(rows)...)
 	if len(v.ResourceDrift) > 0 {
 		detail = append(detail, section("changed outside Turf"))
 		for _, rc := range v.ResourceDrift {
-			note := styles.WarningStyle.Render("drifted")
-			if rc.Change.After == nil {
-				note = styles.ErrorStyle.Render("gone")
+			header := driftHeader(rc.Address, rc.Deposed, rc.Change.After == nil)
+			if rc.Change.movesIdentity() {
+				header += identityNote()
 			}
-			detail = append(detail, "  "+addr(planRowAddr(rc.Address, rc.Deposed))+dot()+note)
+			detail = append(detail, "  "+header)
 			detail = append(detail, resourceChangeDiff(rc.Change, "    ")...)
 		}
 	}
 	if len(v.DeferredChanges) > 0 {
 		detail = append(detail, section("deferred"))
 		for _, d := range v.DeferredChanges {
-			row := "  " + resourceChangeHeader(d.ResourceChange, "")
-			if d.Reason != "" {
-				row += dot() + styles.WarningStyle.Render(d.Reason)
-			}
-			detail = append(detail, row)
+			detail = append(detail, "  "+deferredRow(d.ResourceChange, d.Reason))
 		}
 	}
 	if lines := outputChangeLines(v.OutputChanges); len(lines) > 0 {
@@ -2105,6 +2229,59 @@ func planDocDetail(v showView) []string {
 		}
 	}
 	return detail
+}
+
+// maxPlanRows is how many of a plan's resource changes the expansion prints.
+const maxPlanRows = 25
+
+func moreChanges(n int) string {
+	return muted(fmt.Sprintf("…(+%d more resource changes)", n))
+}
+
+// resourceChangeRows renders resource changes, each a header and its attribute diff. One
+// that does nothing, which only a show of its address lists, says so.
+func resourceChangeRows(rows []resourceChangeView) []string {
+	var out []string
+	for i, rc := range rows {
+		if i == maxPlanRows {
+			if !rc.Change.annotated {
+				return append(out, moreChanges(len(rows)-i))
+			}
+			return append(out, moreChangesByKind(rows[i:], func(rc resourceChangeView) string {
+				if !worthARow(rc) {
+					return "" // asked for by its address
+				}
+				return changeKind(rc.Change.Actions)
+			}))
+		}
+		header, diff := resourceChangeHeader(rc, ""), resourceChangeDiff(rc.Change, "  ")
+		if rc.Change.movesIdentity() {
+			header += identityNote()
+		}
+		if !worthARow(rc) && len(diff) == 0 {
+			header += dot() + muted("no changes")
+		}
+		out = append(append(out, header), diff...)
+	}
+	return out
+}
+
+// driftHeader is the header of an object that changed outside Turf, or that is gone.
+func driftHeader(address, deposed string, gone bool) string {
+	note := styles.WarningStyle.Render("drifted")
+	if gone {
+		note = styles.ErrorStyle.Render("gone")
+	}
+	return addr(planRowAddr(address, deposed)) + dot() + note
+}
+
+// deferredRow is a change left to a later round, and why.
+func deferredRow(rc resourceChangeView, reason string) string {
+	row := resourceChangeHeader(rc, "")
+	if reason != "" {
+		row += dot() + styles.WarningStyle.Render(reason)
+	}
+	return row
 }
 
 // worthARow reports whether a resource change belongs in the expansion. Terraform
@@ -2132,7 +2309,7 @@ func resourceChangeHeader(rc resourceChangeView, indent string) string {
 		header += dot() + colored(note, styles.Accent)
 	}
 	if rc.PreviousAddress != "" && rc.PreviousAddress != rc.Address {
-		header += dot() + muted("moved from "+rc.PreviousAddress)
+		header += dot() + muted("moved from "+printable(rc.PreviousAddress))
 	}
 	if paths := replacePaths(rc.Change.ReplacePaths); paths != "" {
 		header += dot() + styles.WarningStyle.Render("forces replacement: "+paths)
@@ -2153,7 +2330,7 @@ func resourceChangeDiff(ch changeView, indent string) []string {
 		return []string{indent + muted("(known after apply)")}
 	}
 	after, _ := overlaid.(map[string]any)
-	return attrDiffNoted(before, after, ch.BeforeSensitive, ch.AfterSensitive, ch.moves(overlaid), indent)
+	return attrDiffNoted(before, after, ch.BeforeSensitive, ch.AfterSensitive, ch.moves(overlaid), ch.annotated, indent)
 }
 
 // outputChangeLines renders the plan's output changes as one aligned diff: each
@@ -2179,7 +2356,7 @@ func outputChangeLines(changes map[string]changeView) []string {
 	if len(after) == 0 {
 		return nil
 	}
-	return attrDiffNoted(before, after, beforeMask, afterMask, moves, "  ")
+	return attrDiffNoted(before, after, beforeMask, afterMask, moves, false, "  ")
 }
 
 // replacePaths renders a change's replace_paths as "a.b, c[0]".
@@ -2203,7 +2380,7 @@ func pathString(path []any) string {
 			if b.Len() > 0 {
 				b.WriteByte('.')
 			}
-			b.WriteString(x)
+			b.WriteString(keyName(x))
 		case float64:
 			fmt.Fprintf(&b, "[%s]", strconv.FormatFloat(x, 'f', -1, 64))
 		}
@@ -2367,7 +2544,7 @@ type workspaceOpenView struct {
 	// Warnings carries informational notes — a backend type diverging from the
 	// declared one, or state recording a provider the configuration no longer
 	// declares.
-	Warnings []string `json:"warnings,omitempty"`
+	Warnings []string `json:"warnings,omitempty" text:"lines"`
 }
 
 // convergenceFactView is the convergence holding a workspace, as turf_open and
@@ -2536,7 +2713,7 @@ type workspaceShowView struct {
 		Convergence    *convergenceFactView `json:"convergence,omitempty"`
 		Planfiles      []planfileFactView   `json:"planfiles,omitempty"`
 		Drift          *driftBlockView      `json:"drift,omitempty"`
-		Warning        string               `json:"warning,omitempty"`
+		Warning        string               `json:"warning,omitempty" text:"lines"`
 	} `json:"workspaces"`
 }
 
@@ -2591,7 +2768,7 @@ func renderWorkspaceShow(msg *types.Message, s spinner.Spinner, ss service.Sessi
 			detail = append(detail, driftNoticeLines(w.Drift, "    ")...)
 		}
 		if w.Warning != "" {
-			detail = append(detail, "  "+styles.WarningStyle.Render("⚠ "+w.Warning))
+			detail = append(detail, "  "+warning(w.Warning))
 		}
 	}
 	return lineWithDetail(msg, s, ss, summary, detail, width)
@@ -2654,7 +2831,7 @@ type identityView struct {
 	Issuer       string `json:"issuer,omitempty"`
 	PlanSubject  string `json:"plan_subject,omitempty"`
 	ApplySubject string `json:"apply_subject,omitempty"`
-	Note         string `json:"note,omitempty"`
+	Note         string `json:"note,omitempty" text:"lines"`
 }
 
 // identityLines is the identity block of an open or status expansion: one row per
@@ -2686,7 +2863,7 @@ func identityLines(id *identityView, indent string) []string {
 		}
 	}
 	if id.Note != "" {
-		out = append(out, indent+"  "+muted(id.Note))
+		out = append(out, indent+"  "+message(styles.MutedStyle, id.Note))
 	}
 	return out
 }
@@ -2701,7 +2878,7 @@ type stateListView struct {
 	Resources []stateResourceView `json:"resources"`
 	// Outputs are the root outputs ({} when there are none).
 	Outputs  map[string]outputValueView `json:"outputs,omitempty"`
-	Warnings []string                   `json:"warnings,omitempty"`
+	Warnings []string                   `json:"warnings,omitempty" text:"lines"`
 }
 
 type stateResourceView struct {
@@ -2848,7 +3025,7 @@ func renderTaint(msg *types.Message, s spinner.Spinner, ss service.SessionStateR
 
 type providerDescribeView struct {
 	Type           string         `json:"type"`
-	Description    string         `json:"description"`
+	Description    string         `json:"description" text:"lines"`
 	Properties     map[string]any `json:"properties"`
 	Required       []string       `json:"required"`
 	IdentitySchema map[string]any `json:"identity_schema,omitempty"`
@@ -2888,7 +3065,7 @@ func renderProviderDescribe(msg *types.Message, s spinner.Spinner, ss service.Se
 
 	var detail []string
 	if d.Description != "" {
-		detail = append(detail, muted(firstLine(d.Description)))
+		detail = append(detail, message(styles.MutedStyle, firstLine(d.Description)))
 	}
 	if len(d.Properties) > 0 {
 		detail = append(detail, section("attributes"))
@@ -2950,7 +3127,7 @@ func attrSchemaLine(name string, prop any, required bool) string {
 	m, _ := prop.(map[string]any)
 	out := addr(name)
 	if t, ok := m["type"].(string); ok && t != "" {
-		out += muted("  " + t)
+		out += muted("  " + printable(t))
 	}
 	usage, _ := m["usage"].(string)
 	if required {
@@ -2978,7 +3155,7 @@ type providerSearchView struct {
 	Providers []struct {
 		Name        string `json:"name"`
 		Version     string `json:"version"`
-		Description string `json:"description"`
+		Description string `json:"description" text:"lines"`
 	} `json:"providers"`
 }
 
@@ -3008,7 +3185,7 @@ func renderProviderSearch(msg *types.Message, s spinner.Spinner, ss service.Sess
 			row += dot() + muted("v"+p.Version)
 		}
 		if p.Description != "" {
-			row += dot() + muted(truncateStr(p.Description, 60))
+			row += dot() + message(styles.MutedStyle, truncateStr(p.Description, 60))
 		}
 		detail = append(detail, row)
 	}
@@ -3119,7 +3296,7 @@ type driftSettingsView struct {
 type driftBindingView struct {
 	Source      string `json:"source"`
 	Provider    string `json:"provider"`
-	Description string `json:"description,omitempty"`
+	Description string `json:"description,omitempty" text:"lines"`
 	Heard       string `json:"heard,omitempty"`
 }
 
@@ -3139,7 +3316,7 @@ type driftNoticeView struct {
 	Paths           []string `json:"paths,omitempty"`
 	Source          string   `json:"source,omitempty"`
 	FirstSeen       string   `json:"first_seen,omitempty"`
-	Messages        []string `json:"messages,omitempty"`
+	Messages        []string `json:"messages,omitempty" text:"lines"`
 	MessagesOmitted int      `json:"messages_omitted,omitempty"`
 	Reason          string   `json:"reason,omitempty"`
 	New             bool     `json:"new,omitempty"`
@@ -3159,7 +3336,7 @@ type watchView struct {
 	Outcome        string          `json:"outcome"`
 	WorkspaceAlias string          `json:"workspace_alias,omitempty"`
 	Drift          *driftBlockView `json:"drift,omitempty"`
-	Note           string          `json:"note,omitempty"`
+	Note           string          `json:"note,omitempty" text:"lines"`
 }
 
 // driftClasses is the notice classes in the server's severity order, each with the
@@ -3377,7 +3554,7 @@ func plural(n int, one, many string) string {
 func driftBindingRow(b driftBindingView) string {
 	row := addr(b.Provider) + muted(" → ") + bold(b.Source, styles.Accent)
 	if b.Description != "" {
-		row += dot() + muted(b.Description)
+		row += dot() + message(styles.MutedStyle, b.Description)
 	}
 	if b.Heard != "" {
 		row += dot() + driftHeardWord(b.Heard)
@@ -3409,7 +3586,7 @@ func driftHeardWord(heard string) string {
 type driftSourcesView struct {
 	Sources []struct {
 		Name        string `json:"name"`
-		Description string `json:"description,omitempty"`
+		Description string `json:"description,omitempty" text:"lines"`
 		Providers   []struct {
 			Provider string `json:"provider"`
 			Heard    string `json:"heard"`
@@ -3437,7 +3614,7 @@ func renderDriftSources(msg *types.Message, s spinner.Spinner, ss service.Sessio
 	for _, src := range v.Sources {
 		row := bold(src.Name, styles.Accent)
 		if src.Description != "" {
-			row += dot() + muted(src.Description)
+			row += dot() + message(styles.MutedStyle, src.Description)
 		}
 		row += dot() + muted(plural(src.Workspaces, "workspace", "workspaces"))
 		detail = append(detail, row)
@@ -3466,7 +3643,7 @@ type checkView struct {
 	Checks         *checksView `json:"checks,omitempty"`
 	Uncounted      int         `json:"uncounted,omitempty"`
 	EvaluationID   string      `json:"evaluation_id,omitempty"`
-	Note           string      `json:"note,omitempty"`
+	Note           string      `json:"note,omitempty" text:"lines"`
 }
 
 // checkTarget is the workspace a check call acts on, and the checks it names.
@@ -3578,7 +3755,7 @@ func renderWatch(msg *types.Message, s spinner.Spinner, ss service.SessionStateR
 	case "unwatched":
 		summary += dot() + bold("not watched", styles.TextMuted)
 		if r := unwatchedReason(w.Note); r != "" {
-			detail = append(detail, muted(r))
+			detail = append(detail, message(styles.MutedStyle, r))
 		}
 	case "":
 	default:
@@ -3603,7 +3780,7 @@ type initProviderView struct {
 	Provider    string `json:"provider"`
 	Version     string `json:"version,omitempty"`
 	Constraints string `json:"constraints,omitempty"`
-	Error       string `json:"error,omitempty"`
+	Error       string `json:"error,omitempty" text:"lines"`
 }
 
 type initVariableView struct {
@@ -3661,7 +3838,7 @@ type initView struct {
 		Status string `json:"status"`
 		// Warning is tofu init's for a lock file Terraform wrote (1.7): the
 		// entries init rewrote for the OpenTofu registry's providers.
-		Warning string `json:"warning,omitempty"`
+		Warning string `json:"warning,omitempty" text:"lines"`
 	} `json:"lock_file,omitempty"`
 	Variables []initVariableView `json:"variables,omitempty"`
 	Outputs   []initOutputView   `json:"outputs,omitempty"`
@@ -3820,7 +3997,7 @@ func initDetail(providers []initProviderView, vars []initVariableView, outs []in
 			}
 			switch {
 			case p.Error != "":
-				row += " " + styles.ErrorStyle.Render(p.Error)
+				row += " " + message(styles.ErrorStyle, p.Error)
 			case p.Version != "":
 				row += muted(" → ") + colored("v"+p.Version, styles.Success)
 			}
@@ -3928,13 +4105,17 @@ func planAction(actions []string) (label string, c color.Color, glyph string) {
 	}
 }
 
+func warning(text string) string {
+	return styles.WarningStyle.Render("⚠ ") + message(styles.WarningStyle, text)
+}
+
 // warningLines renders a result's non-fatal diagnostics as ⚠-prefixed detail rows.
 // Every turf tool that reports warnings reports them the same way, so the shape is
 // shared rather than repeated per renderer.
 func warningLines(warnings []string) []string {
 	lines := make([]string, 0, len(warnings))
 	for _, w := range warnings {
-		lines = append(lines, styles.WarningStyle.Render("⚠ "+w))
+		lines = append(lines, warning(w))
 	}
 	return lines
 }

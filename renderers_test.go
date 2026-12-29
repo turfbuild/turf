@@ -488,9 +488,11 @@ func TestAttrDiff_MaskedChange(t *testing.T) {
 	}
 }
 
-// oneLine is rendered output with its styling gone and every run of space, line breaks
-// included, a single one.
-func oneLine(s string) string { return strings.Join(strings.Fields(plainNorm(s)), " ") }
+// oneLine is rendered output on one line: its styling gone, with the bars a message is
+// hung at, and every run of space, line breaks included, a single one.
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(strings.ReplaceAll(plainNorm(s), "│ ", "")), " ")
+}
 
 // TestShow_SensitivityChanges: a change of what is sensitive reads as one placeholder and
 // a note, never a value from either side, whether the document says what moves or its
@@ -1471,6 +1473,108 @@ func readTestdata(t *testing.T, name string) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+// applyResult is an apply's result with this progress, invented to the shape of the
+// server's (1.8).
+func applyResult(outcome, round, progress, rounds string) string {
+	return `{"convergence_id":"p-1","workspace_alias":"default","kind":"up","outcome":"` + outcome + `","round":` + round + `,"ended":false,
+		"note":"AGENT NOTE","next":{"tool":"apply"}` + progress + `,"rounds":[` + rounds + `]}`
+}
+
+// While a round applies, the line says how far it is, and the expansion what landed since
+// the last result, what is running and what failed.
+func TestConvergence_ProgressWhileApplying(t *testing.T) {
+	const round = `{"round":1,"status":"applying","approval":"asked","planned":8,"deferred":2,"applied":4,"failed":2,"skipped":1,
+		"failures":[{"address":"acme_app.shop","error":"quota exceeded"}]}`
+	result := applyResult("applying", "1", `,"progress":{"round":1,"done":3,"total":8,"landed":["acme_network.main","acme_disk.data[0]"],
+		"running":["acme_server.web"],"failed":["acme_app.cart","acme_app.shop"],"skipped":1}`, round)
+	line := plainNorm(renderFor("turf_apply", result, hiddenState{}))
+	if want := "p-1 · deploy · round 1 · applying… · 3 of 8 done · 2 failed · 1 skipped"; !strings.Contains(line, want) {
+		t.Fatalf("the line says how far the apply is:\n%s\nwant %s", line, want)
+	}
+	out := plainNorm(renderFor("turf_apply", result, service.StaticSessionState{}))
+	wantInOrder(t, out, "rounds:", "round 1 · applying · 4 applied", "✗ acme_app.shop: quota exceeded", "✗ acme_app.cart",
+		"landed acme_network.main, acme_disk.data[0]", "running acme_server.web")
+	if strings.Count(out, "acme_app.shop") != 1 || strings.Contains(out, "more)") || strings.Contains(out, "AGENT NOTE") {
+		t.Fatalf("a failure is printed once, no list is cut, and the note is the agent's:\n%s", out)
+	}
+
+	// The next result has what landed after it, and only that is printed.
+	next := plainNorm(renderFor("turf_apply", applyResult("applying", "1",
+		`,"progress":{"round":1,"done":4,"total":8,"landed":["acme_server.web"],"failed":["acme_app.shop"]}`, round), service.StaticSessionState{}))
+	wantInOrder(t, next, "4 of 8 done", "landed acme_server.web")
+	for _, absent := range []string{"acme_network.main", "running"} {
+		if strings.Contains(next, absent) {
+			t.Fatalf("should not contain %q:\n%s", absent, next)
+		}
+	}
+
+	// Nothing landed yet is said too.
+	if line := plainNorm(renderFor("turf_apply", applyResult("applying", "1", `,"progress":{"round":1,"done":0,"total":8}`, round), hiddenState{})); !strings.Contains(line, "applying… · 0 of 8 done") {
+		t.Fatalf("an apply with nothing done: %s", line)
+	}
+}
+
+// The lists the server cuts say how many more there are.
+func TestConvergence_ProgressSaysHowManyMore(t *testing.T) {
+	out := plainNorm(renderFor("turf_apply", applyResult("applying", "1", `,"progress":{"round":1,"done":60,"total":300,
+		"landed":["acme_disk.data[0]"],"landed_omitted":40,"running":["acme_server.web[0]"],"running_omitted":5,
+		"failed":["acme_app.a","acme_app.b"],"failed_omitted":3}`,
+		`{"round":1,"status":"applying","planned":300,"applied":60,"failed":5,"failures":[{"address":"acme_app.a","error":"quota"}]}`), service.StaticSessionState{}))
+	wantInOrder(t, out, "60 of 300 done · 5 failed", "✗ acme_app.a: quota", "✗ acme_app.b", "✗ …(+3 more)",
+		"landed acme_disk.data[0] …(+40 more)", "running acme_server.web[0] …(+5 more)")
+}
+
+func TestConvergence_ProgressAtTurfActions(t *testing.T) {
+	const progress = `,"progress":{"round":1,"done":1,"total":3,"landed":["acme_server.web"],"running":["acme_server.db"]},
+		"action_requests":[{"key":"check","round":1,"action":"action.turf_action.check","invocation":"i","event":"after_create","on_failure":"halt","if_failed":"the round stops","prompt":"Check the page."}]`
+	result := applyResult("awaiting_actions", "1", progress, `{"round":1,"status":"applying","planned":2,"applied":1}`)
+	if line := plainNorm(renderFor("turf_apply", result, hiddenState{})); !strings.Contains(line, "round 1 · awaiting 1 action(s) · 1 of 3 done") {
+		t.Fatalf("the line says how far the apply is: %s", line)
+	}
+	out := plainNorm(renderFor("turf_apply", result, service.StaticSessionState{}))
+	wantInOrder(t, out, "1 action(s) waiting:", "Check the page.", "round 1 · applying · 1 applied", "landed acme_server.web", "running acme_server.db")
+}
+
+// The first result after an apply says what landed last, under the round it was in; its
+// line is the ending's, or the next round's gate.
+func TestConvergence_ProgressAfterTheApply(t *testing.T) {
+	const progress = `,"progress":{"round":1,"done":3,"total":3,"landed":["acme_server.web"]}`
+	gate := applyResult("awaiting_plan", "2", progress,
+		`{"round":1,"status":"applied","approval":"asked","planned":3,"deferred":1,"applied":3},{"round":2,"status":"awaiting_plan"}`)
+	if line := plainNorm(renderFor("turf_apply", gate, hiddenState{})); !strings.Contains(line, "round 2 · awaiting plan") || strings.Contains(line, "done") {
+		t.Fatalf("the gate's line is of its own round: %s", line)
+	}
+	out := plainNorm(renderFor("turf_apply", gate, service.StaticSessionState{}))
+	wantInOrder(t, out, "round 1 · applied · 3 applied", "landed acme_server.web", "round 2 · awaiting plan")
+	if strings.Count(out, "landed") != 1 {
+		t.Fatalf("round 1's progress stands under round 1 alone:\n%s", out)
+	}
+
+	planning := applyResult("planning", "2", progress, `{"round":1,"status":"applied","applied":3},{"round":2,"status":"planning"}`)
+	if line := plainNorm(renderFor("turf_plan", planning, hiddenState{})); !strings.Contains(line, "round 2 · planning…") || strings.Contains(line, "done") {
+		t.Fatalf("round 1's progress is not round 2's: %s", line)
+	}
+
+	ended := strings.Replace(applyResult("converged", "1", progress, `{"round":1,"status":"applied","planned":3,"applied":3}`), `"ended":false`, `"ended":true`, 1)
+	if line := plainNorm(renderFor("turf_apply", ended, hiddenState{})); !strings.Contains(line, "converged · 3 applied") || strings.Contains(line, "of 3") {
+		t.Fatalf("an ending has its totals: %s", line)
+	}
+	wantInOrder(t, plainNorm(renderFor("turf_apply", ended, service.StaticSessionState{})), "round 1 · applied · 3 applied", "landed acme_server.web")
+}
+
+// An older server's result has no progress, and says no more than it did.
+func TestConvergence_NoProgress(t *testing.T) {
+	for outcome, want := range map[string]string{
+		"applying":      "p-1 · deploy · round 1 · applying…",
+		"awaiting_plan": "p-1 · deploy · round 1 · awaiting plan",
+	} {
+		out := oneLine(plainNorm(renderFor("turf_apply", applyResult(outcome, "1", "", `{"round":1,"status":"applying","planned":8}`), service.StaticSessionState{})))
+		if got := strings.TrimPrefix(out, "✓ Apply "); got != want+" rounds: round 1 · applying · 8 planned" {
+			t.Fatalf("%s without progress: %q", outcome, got)
+		}
+	}
 }
 
 // The recorded round-2 plan of fixture core: two creates whose ids are unknown until
@@ -2514,7 +2618,7 @@ func TestInit_StackAndIdentityTokens(t *testing.T) {
 // plainFlat is plainNorm with wrapped lines joined, for asserting on a line that
 // is longer than the test's terminal.
 func plainFlat(s string) string {
-	return strings.Join(strings.Fields(plainNorm(s)), " ")
+	return oneLine(s)
 }
 
 // A stack name the server refuses leads the error line: the request's stack is

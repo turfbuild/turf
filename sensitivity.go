@@ -44,6 +44,13 @@ func (s sided) kind() string {
 	return "scalar"
 }
 
+// anotherShape reports whether a value goes from a scalar, a list or an object to another
+// of them.
+func anotherShape(before, after any) bool {
+	b, a := sided{value: before}.kind(), sided{value: after}.kind()
+	return b != "" && a != "" && b != a
+}
+
 // joinMasks is the masks to print the two sides of a change by. A path either side marks
 // is marked on both. The elements of a list are matched by index where both sides have as
 // many; an element added, removed or moved is left to relate.

@@ -726,7 +726,8 @@ branding:
   # Appended to turf's persona as extra standing guidance.
   additional_instructions: |
     Treat platform policy as a gate: evaluate the plan against the workspace's
-    policy set before asking the user to approve it.
+    policy set before asking the user to approve it. Policy input is the whole
+    plan document: turf_show with full: true, not its default view.
 ```
 
 Branding is **look and voice only — it does not rename turf.** There is no `name`

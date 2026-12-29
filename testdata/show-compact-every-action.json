@@ -1,0 +1,118 @@
+{
+  "view": "compact",
+  "note": "What this plan changes, for review. Not policy input: give a policy tool the whole document (full: true, or plan.uri). address: [\"<address>\"] shows rows whole.",
+  "counts": {
+    "add": 2,
+    "change": 1,
+    "destroy": 2,
+    "replace": 1,
+    "import": 1,
+    "forget": 1,
+    "read": 1,
+    "deferred": 1,
+    "drift": 1,
+    "outputs": 1
+  },
+  "changes": [
+    {
+      "address": "aws_db_instance.main",
+      "actions": [
+        "create"
+      ],
+      "after": {
+        "password": "__cty_sensitive__",
+        "port": 5432
+      }
+    },
+    {
+      "address": "aws_instance.web",
+      "actions": [
+        "update"
+      ],
+      "diff": {
+        "tags.k": {
+          "before": "old",
+          "after": "new"
+        }
+      }
+    },
+    {
+      "address": "aws_instance.old",
+      "actions": [
+        "delete"
+      ]
+    },
+    {
+      "address": "aws_instance.r",
+      "actions": [
+        "delete",
+        "create"
+      ]
+    },
+    {
+      "address": "aws_s3_bucket.b",
+      "actions": [
+        "no-op"
+      ],
+      "importing": {
+        "id": "b"
+      }
+    },
+    {
+      "address": "data.aws_ami.a",
+      "actions": [
+        "read"
+      ],
+      "after": {}
+    },
+    {
+      "address": "aws_instance.gone",
+      "actions": [
+        "forget"
+      ]
+    }
+  ],
+  "drift": [
+    {
+      "address": "aws_instance.web",
+      "actions": [
+        "update"
+      ],
+      "diff": {
+        "secret": {
+          "before": "__cty_sensitive__",
+          "after": "__cty_sensitive__"
+        }
+      }
+    }
+  ],
+  "outputs": [
+    {
+      "name": "conn",
+      "actions": [
+        "create"
+      ],
+      "after": "__cty_sensitive__"
+    }
+  ],
+  "deferred": [
+    {
+      "reason": "resource_config_unknown",
+      "actions": [
+        "create"
+      ],
+      "addresses": [
+        "k8s.x"
+      ]
+    }
+  ],
+  "invocations": [
+    {
+      "address": "action.turf_confirm.gate",
+      "type": "turf_confirm",
+      "caller": "aws_db_instance.main",
+      "event": "before_create",
+      "on_failure": "halt"
+    }
+  ]
+}
