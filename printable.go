@@ -149,7 +149,10 @@ func hang(row string, width int) string {
 			}
 			first, rest, more = wrapped, left, true
 		}
-		rest = lipgloss.Wrap(rest, max(width-ansi.StringWidth(bar), 1), "")
+		// Wrap leaves a line too wide where a blank stands before a word longer than it,
+		// and the terminal would break that line again, past the bar.
+		narrow := max(width-ansi.StringWidth(bar), 1)
+		rest = ansi.Hardwrap(lipgloss.Wrap(rest, narrow, ""), narrow, true)
 	}
 	if !more {
 		return first

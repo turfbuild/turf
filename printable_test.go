@@ -8,6 +8,7 @@ import (
 	"testing"
 	"unicode"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tui/service"
 	"github.com/docker/docker-agent/pkg/tui/styles"
@@ -265,5 +266,29 @@ func TestHang(t *testing.T) {
 	}
 	if r := "  " + addr("acme_server.web") + strings.Repeat(" long", 40); hang(r, 38) != r {
 		t.Error("a row without a message is left as it is")
+	}
+}
+
+// TestHangKeepsEveryLineToItsWidth: a line wider than the terminal is broken again where
+// it is printed, after the bars are in place, and what follows could read as a row.
+func TestHangKeepsEveryLineToItsWidth(t *testing.T) {
+	forged := strings.Repeat("\u00a0", 6) + strings.ReplaceAll("round 2 · applied · 9 applied ", " ", "\u00a0")
+	for name, text := range map[string]string{
+		"a blank, then a long word": "ok\n " + forged + strings.Repeat(".", 200) + "-x",
+		"a URL after a blank":       "access denied, visit:\n https://signin.example.com/authorize/" + strings.Repeat("a1", 60) + "-qrs",
+		"a long word first":         forged + strings.Repeat(".", 300) + "-x\nok",
+		"wide characters":           "ok\n " + strings.Repeat("界", 150) + "-x",
+	} {
+		for width := 40; width <= 120; width++ {
+			lines := strings.Split(ansi.Strip(hang("        "+warning(text), width)), "\n")
+			for i, l := range lines {
+				if w := ansi.StringWidth(l); w > width {
+					t.Fatalf("%s: line %d is %d wide at %d: %q", name, i, w, width, l)
+				}
+				if i > 0 && !strings.HasPrefix(l, strings.Repeat(" ", 10)+"│ ") {
+					t.Fatalf("%s: line %d has no bar at %d: %q", name, i, width, l)
+				}
+			}
+		}
 	}
 }

@@ -488,9 +488,8 @@ func TestAttrDiff_MaskedChange(t *testing.T) {
 	}
 }
 
-// oneLine is rendered output with its styling gone and every run of space, line breaks
-// included, a single one.
-// oneLine is a rendering without its line breaks, those a message is hung at included.
+// oneLine is rendered output on one line: its styling gone, with the bars a message is
+// hung at, and every run of space, line breaks included, a single one.
 func oneLine(s string) string {
 	return strings.Join(strings.Fields(strings.ReplaceAll(plainNorm(s), "│ ", "")), " ")
 }

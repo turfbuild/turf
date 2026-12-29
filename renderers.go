@@ -4105,13 +4105,13 @@ func planAction(actions []string) (label string, c color.Color, glyph string) {
 	}
 }
 
-// warningLines renders a result's non-fatal diagnostics as ⚠-prefixed detail rows.
-// Every turf tool that reports warnings reports them the same way, so the shape is
-// shared rather than repeated per renderer.
 func warning(text string) string {
 	return styles.WarningStyle.Render("⚠ ") + message(styles.WarningStyle, text)
 }
 
+// warningLines renders a result's non-fatal diagnostics as ⚠-prefixed detail rows.
+// Every turf tool that reports warnings reports them the same way, so the shape is
+// shared rather than repeated per renderer.
 func warningLines(warnings []string) []string {
 	lines := make([]string, 0, len(warnings))
 	for _, w := range warnings {
