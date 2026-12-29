@@ -152,7 +152,33 @@ func TestShow_CompactRows(t *testing.T) {
 		{
 			name: "a value that takes another shape",
 			row:  `{"address":"acme_server.web","actions":["update"],"diff":{"conf":{"before":"a","after":{"k":"b"}}}}`,
-			want: []string{"~ conf = {", `k = "b"`, "}"},
+			want: []string{`- conf = "a"`, "+ conf = {", `+ k = "b"`, "}"},
+		},
+		{
+			name: "values of another shape, sensitive and unknown parts too",
+			row: `{"address":"acme_server.web","actions":["update"],"diff":{"ports":{"before":[80,"__cty_sensitive__"],"after":"all"},
+				"peers":{"before":{"a":1},"after":["b",null]},"zone":{"before":["a"],"after":{}}},"unknown":["peers[1]"]}`,
+			want:   []string{`- peers = {`, "- a = 1", "}", `+ peers = ["b", (known after apply)]`, "- ports = [80, (sensitive value)]", `+ ports = "all"`, `- zone = ["a"]`, "+ zone = {}"},
+			absent: []string{"~ p", "~ z", "null"},
+		},
+		{
+			name:   "nothing on either side",
+			row:    `{"address":"acme_server.web","actions":["update"],"diff":{"gone":{"before":null},"size":{"before":1,"after":2},"void":{"before":null,"after":null}}}`,
+			want:   []string{"~ acme_server.web", "~ size = 1 → 2"},
+			absent: []string{"gone", "void"},
+		},
+		{
+			name:   "an unknown inside what is hidden",
+			row:    `{"address":"acme_db.main","actions":["create"],"after":{"conn":"__cty_sensitive__","list":["__cty_sensitive__"]},"unknown":["conn","conn.id","list[0].id"]}`,
+			want:   []string{"+ conn = (sensitive value)", "+ list = [(sensitive value)]"},
+			absent: []string{"known after apply", "conn.id", "list[0]"},
+		},
+		{
+			name: "a change of the resource's identity",
+			row: `{"address":"acme_server.web","actions":["update"],"identity":{"before":{"id":"i-1"},"after":{"id":"i-2"}}},
+				{"address":"acme_server.db","actions":["update"],"left_out":["identity"]}`,
+			want:   []string{"~ acme_server.web · resource identity changes", "~ acme_server.db", "…(not listed: a change of the resource's identity)"},
+			absent: []string{"i-1", "i-2"},
 		},
 		{
 			name: "a path this CLI cannot read",
@@ -178,25 +204,29 @@ func TestShow_CompactSections(t *testing.T) {
 		"counts":{"add":1,"change":2,"sensitivity_only":1,"destroy":1,"replace":1,"import":1,"forget":1,"read":1,"deferred":3,"drift":2,"outputs":4,"moved":1,"unchanged":9},
 		"changes":[{"address":"acme_server.web","actions":["update"],"diff":{"image":{"before":"web-1","after":"web-2"}}}],
 		"drift":[{"address":"acme_server.web","actions":["update"],"diff":{"size":{"before":"small","after":"large"}}},
-			{"address":"acme_disk.scratch","actions":["delete"]}],
+			{"address":"acme_disk.scratch","actions":["delete"]},
+			{"address":"acme_disk.data","actions":["update"],"identity":{"before":{"id":"d-1"},"after":{"id":"d-2"}}}],
 		"outputs":[{"name":"api_key","actions":["create"],"after":"__cty_sensitive__"},
 			{"name":"endpoint","actions":["create"],"after":{"host":"shop.example"},"unknown":["endpoint.port"]},
 			{"name":"legacy","actions":["delete"]},
 			{"name":"url","actions":["update"],"diff":{"url.host":{"before":"old.example","after":"shop.example"}}}],
 		"deferred":[{"reason":"provider_config_unknown","actions":["create"],"addresses":["acme_app.cart","acme_app.shop"]},
-			{"reason":"deferred_prereq","actions":["update"],"previous_address":"acme_app.b","addresses":["acme_app.c"]}],
+			{"reason":"deferred_prereq","actions":["update"],"previous_address":"acme_app.b","addresses":["acme_app.c"]},
+			{"reason":"resource_config_unknown","actions":["delete"],"deposed":"a1b2c3d4","addresses":["acme_app.old"]},
+			{"reason":"resource_config_unknown","actions":["no-op"],"importing":{"id":"app-9"},"addresses":["acme_app.found"]}],
 		"invocations":[{"address":"action.turf_action.smoke","type":"turf_action","caller":"acme_server.web","event":"after_update","on_failure":"continue"}]}`
 	line := plainNorm(renderWithArgs("turf_show", view, `{"convergence_id":"p-1","round":2}`, hiddenState{}, 1))
-	want := "plan · p-1 · round 2 · +1 ~2 -1 · 1 sensitivity only · 1 replaced · 1 to import · 1 to forget · 1 to read · 1 to invoke · 3 deferred · 2 drifted · 4 output change(s)"
+	want := "plan · p-1 · round 2 · +1 ~2 -1 · 1 sensitivity only · 1 replaced · 1 to import · 1 to forget · 1 to move · 1 to read · 1 to invoke · 3 deferred · 2 drifted · 4 output change(s)"
 	if !strings.Contains(oneLine(line), want) || strings.Contains(line, "not listed") {
 		t.Fatalf("the line reads the counts:\n%s\nwant %s", line, want)
 	}
 	out := plainNorm(renderFor("turf_show", view, service.StaticSessionState{}))
 	wantInOrder(t, out,
 		"~ acme_server.web", `~ image = "web-1" → "web-2"`,
-		"changed outside Turf:", "acme_server.web · drifted", `~ size = "small" → "large"`, "acme_disk.scratch · gone",
+		"changed outside Turf:", "acme_server.web · drifted", `~ size = "small" → "large"`, "acme_disk.scratch · gone", "acme_disk.data · drifted · resource identity changes",
 		"deferred:", "+ acme_app.cart · provider_config_unknown", "+ acme_app.shop · provider_config_unknown",
 		"~ acme_app.c · moved from acme_app.b · deferred_prereq",
+		"- acme_app.old (deposed a1b2c3d4) · resource_config_unknown", "acme_app.found · adopt id=app-9 · resource_config_unknown",
 		"outputs:", "+ api_key = (sensitive value)", "+ endpoint = {", `+ host = "shop.example"`, "+ port = (known after apply)", "- legacy",
 		`~ url.host = "old.example" → "shop.example"`,
 		"1 to invoke:", "action.turf_action.smoke · after_update of acme_server.web · on failure: continue")
@@ -234,7 +264,7 @@ func TestShow_CompactSaysWhatIsNotListed(t *testing.T) {
 	out := showCompact(rows, more)
 	wantInOrder(t, out, "~ acme_server.web", "…(not listed: values of image, tags)",
 		"-/+ acme_database.main", "…(not listed: values; changes of sensitivity; what forces replacement)",
-		"…(+51 not listed: 48 create, 2 replace, 1 move or import)",
+		"…(+51 not listed: 2 replace, 48 create, 1 move or import)",
 		"changed outside Turf:", "…(+3 not listed)", "deferred:", "…(+5 not listed)",
 		"outputs:", "…(not listed: values of url)", "…(+4 not listed)", "6 to invoke:", "…(+6 not listed)")
 	if strings.Contains(out, "AGENT NOTE") || strings.Contains(out, "rows_cut") {
@@ -246,15 +276,67 @@ func TestShow_CompactSaysWhatIsNotListed(t *testing.T) {
 		t.Fatalf("no row is missing: %s", line)
 	}
 
-	// The expansion's own bound is apart from the view's.
+	// The expansion's own bound is apart from the view's, and says what is past it too.
 	var many []string
 	for i := range maxPlanRows + 7 {
-		many = append(many, fmt.Sprintf(`{"address":"acme_disk.data[%d]","actions":["create"],"after":{"size":1}}`, i))
+		actions, rest := `"create"`, `,"after":{"size":1}`
+		switch i {
+		case maxPlanRows + 2, maxPlanRows + 5:
+			actions, rest = `"delete"`, ""
+		case maxPlanRows + 3:
+			actions, rest = `"create","delete"`, ""
+		}
+		many = append(many, fmt.Sprintf(`{"address":"acme_disk.data[%d]","actions":[%s]%s}`, i, actions, rest))
 	}
 	out = showCompact(strings.Join(many, ","), `"left_out":{"note":"n","not_listed":{"changes: create":9}}`)
-	wantInOrder(t, out, "acme_disk.data[24]", "…(+7 more resource changes)", "…(+9 not listed: 9 create)")
+	wantInOrder(t, out, "acme_disk.data[24]", "…(+7 more resource changes: 2 destroy, 1 replace, 4 create)", "…(+9 not listed: 9 create)")
 	if strings.Contains(out, "acme_disk.data[25]") {
 		t.Fatalf("past the bound:\n%s", out)
+	}
+}
+
+// The line is all that is read of a plan before its rows are: it must not call one clean
+// that has an error, moves something or has rows left out.
+func TestShow_CompactLineOfAPlanThatIsNotClean(t *testing.T) {
+	const none = `"counts":{"add":0,"change":0,"destroy":0}`
+	cases := []struct {
+		name, view, want string
+	}{
+		{"nothing", none, "plan · p-1 · no changes"},
+		{"drift alone", `"counts":{"add":0,"change":0,"destroy":0,"drift":2}`, "plan · p-1 · no changes · 2 drifted"},
+		{"an error", none + `,"errored":true`, "plan · p-1 · errored"},
+		{"an error, and what was planned before it", `"counts":{"add":2,"change":0,"destroy":0,"deferred":1},"errored":true`, "plan · p-1 · +2 · 1 deferred · errored"},
+		{"moves alone", `"counts":{"add":0,"change":0,"destroy":0,"moved":3}`, "plan · p-1 · 3 to move"},
+		{"rows left out", none + `,"left_out":{"note":"n","not_listed":{"changes: no-op":4}}`, "plan · p-1 · 4 row(s) not listed"},
+		{"a count that is none", none + `,"left_out":{"note":"n","not_listed":{"invocations":-3,"drift":-1}}`, "plan · p-1 · no changes"},
+		{"a count that would hide another", none + `,"left_out":{"note":"n","not_listed":{"changes: delete":3,"drift":-3}}`, "plan · p-1 · 3 row(s) not listed"},
+		{"more invocations than there is room for", none + `,"left_out":{"note":"n","not_listed":{"invocations":1000000000000}}`,
+			"plan · p-1 · 1000000000000 to invoke · 1000000000000 row(s) not listed"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			for _, ss := range []service.SessionStateReader{hiddenState{}, service.StaticSessionState{}} {
+				out := oneLine(renderWithArgs("turf_show", `{"view":"compact","changes":[],`+c.view+`}`, `{"convergence_id":"p-1"}`, ss, 1))
+				if line, _, _ := strings.Cut(strings.TrimPrefix(out, "✓ Show "), " …("); !strings.HasPrefix(line, c.want) || strings.Contains(line, "no changes") != strings.Contains(c.want, "no changes") {
+					t.Fatalf("got  %s\nwant %s", out, c.want)
+				}
+			}
+		})
+	}
+}
+
+// The keys of a map that may be sensitive are hidden in a view that was asked for in the
+// clear, or that may have been.
+func TestAsksRevealed(t *testing.T) {
+	for args, want := range map[string]bool{
+		"": false, `{}`: false, `{"show_sensitive":false}`: false, `{"show_sensitive":null}`: false, `{"convergence_id":"p-1"}`: false,
+		`{"show_sensitive":true}`: true, `{"show_sensitive":"true"}`: true, `{"show_sensitive":1}`: true, `{"show_sensitive":"false"}`: true,
+		`{"show_sens`: true, `[]`: true, `not JSON`: true,
+	} {
+		out := plainNorm(renderWithArgs("turf_show", compactPlan(`{"address":"acme_db.main","actions":["create"],"unknown":["users.app_key"]}`, ""), args, service.StaticSessionState{}, 1))
+		if hides := !strings.Contains(out, "app_key"); hides != want {
+			t.Errorf("asked with %q, keys hidden: %v, want %v:\n%s", args, hides, want, out)
+		}
 	}
 }
 
@@ -314,7 +396,7 @@ func TestShow_CompactMasksWhatIsNamed(t *testing.T) {
 			name: "both sides of a path, of one side, and a value below a path",
 			row: `{"address":"acme_db.main","actions":["update"],"diff":{"password":{"before":"hunter2","after":"hunter2-new"},"old":{"before":"hunter2"},"new":{"before":null,"after":"hunter2"},
 				"conn":{"before":{"host":"a","pw":"hunter2"},"after":{"host":"b","pw":"hunter2-new"}},"size":{"before":1,"after":2}},"sensitive":["conn.pw","new","old","password"]}`,
-			want: []string{"~ conn = {", `host = "b"`, "pw = " + hidden, "+ new = " + hidden, "- old = " + hidden, "~ password = " + hidden + " → " + hidden, "~ size = 1 → 2"},
+			want: []string{"- conn = {", `- host = "a"`, "- pw = " + hidden, "+ conn = {", `+ host = "b"`, "+ pw = " + hidden, "+ new = " + hidden, "- old = " + hidden, "~ password = " + hidden + " → " + hidden, "~ size = 1 → 2"},
 		},
 		{
 			name: "an element of a list that begins later",
@@ -432,6 +514,7 @@ func TestShow_MaskingHidesWhatRedactionDoes(t *testing.T) {
 				"saved session": reopened(call, content),
 			}
 			for where, out := range outs {
+				wantInert(t, fmt.Sprintf("plan %d, %s view, %s", i, view, where), out)
 				out = ansiRE.ReplaceAllString(out, "")
 				for _, hidden := range plan.Hidden {
 					secretAbsent(t, out, hidden, fmt.Sprintf("plan %d, %s view, %s", i, view, where))
@@ -492,6 +575,36 @@ func TestShow_AddressRows(t *testing.T) {
 	secretAbsent(t, out, "hunter2", "show address")
 	if strings.Contains(out, "AGENT NOTE") {
 		t.Fatalf("the note is the agent's:\n%s", out)
+	}
+}
+
+// What the compact view's rows say, a row at an address says too.
+func TestShow_AddressRowsThatChangeNoAttribute(t *testing.T) {
+	const same = `"before":{"id":"i"},"after":{"id":"i"}`
+	show := func(rows string) string {
+		return oneLine(renderWithArgs("turf_show", `{"view":"address","changes":[`+rows+`]}`, `{"convergence_id":"p-1"}`, service.StaticSessionState{}, 1))
+	}
+	out := show(`{"address":"acme_disk.b","previous_address":"acme_disk.a","change":{"actions":["no-op"],` + same + `}}`)
+	if want := "p-1 · 1 to move acme_disk.b · moved from acme_disk.a"; !strings.HasSuffix(out, want) {
+		t.Fatalf("a move: %s\nwant %s", out, want)
+	}
+	out = show(`{"address":"acme_disk.a","change":{"actions":["update"],` + same + `,"before_identity":{"arn":"x"},"after_identity":{"arn":"y"}}}`)
+	if want := "p-1 · ~1 ~ acme_disk.a · resource identity changes"; !strings.HasSuffix(out, want) {
+		t.Fatalf("an identity: %s\nwant %s", out, want)
+	}
+	for _, unchanged := range []string{`"actions":["update"],` + same + `,"before_identity":{"arn":"x"},"after_identity":{"arn":"x"}`,
+		`"actions":["create"],"before":null,"after":{"id":"i"},"after_identity":{"arn":"x"}`} {
+		if out := show(`{"address":"acme_disk.a","change":{` + unchanged + `}}`); strings.Contains(out, "identity") {
+			t.Fatalf("no identity changes: %s", out)
+		}
+	}
+
+	many := make([]string, maxPlanRows+3)
+	for i := range many {
+		many[i] = fmt.Sprintf(`{"address":"acme_disk.data[%d]","change":{"actions":["%s"],"before":{"size":1},"after":null}}`, i, []string{"forget", "delete"}[i%2])
+	}
+	if out := show(strings.Join(many, ",")); !strings.Contains(out, "…(+3 more resource changes: 2 destroy, 1 forget)") {
+		t.Fatalf("what is past the bound: %s", out)
 	}
 }
 

@@ -60,9 +60,11 @@ type compactRowView struct {
 	// path below one, or a path in After, where "." is all of it.
 	After              any                     `json:"after,omitempty"`
 	Diff               map[string]compactSides `json:"diff,omitempty"`
-	Unknown            []string                `json:"unknown,omitempty"`
-	Sensitive          []string                `json:"sensitive,omitempty"`
+	Unknown            []string                `json:"unknown,omitempty" text:"raw"`
+	Sensitive          []string                `json:"sensitive,omitempty" text:"raw"`
 	SensitivityChanges []sensitivityMove       `json:"sensitivity_changes,omitempty"`
+	// Identity is there where the resource's identity changes.
+	Identity *compactSides `json:"identity,omitempty"`
 	// LeftOut names the fields the row lost to the view's size, and Changed the
 	// attributes they were of.
 	LeftOut []string `json:"left_out,omitempty"`
@@ -94,6 +96,7 @@ func renderCompactPlan(msg *types.Message, s spinner.Spinner, ss service.Session
 	if !parseContent(msg, &v) {
 		return fallbackLine(msg, s, ss, width)
 	}
+	maps.DeleteFunc(v.LeftOut.NotListed, func(_ string, n int) bool { return n <= 0 })
 	revealed := asksRevealed(msg)
 	var notes []string
 	for _, rows := range [][]compactRowView{v.Changes, v.Drift, v.Outputs} {
@@ -103,25 +106,34 @@ func renderCompactPlan(msg *types.Message, s spinner.Spinner, ss service.Session
 			}
 		}
 	}
+	return lineWithDetail(msg, s, ss, appendDot(head, v.tally()), append(notes, v.detail()...), width)
+}
+
+// tally is planCountsTally of the whole plan, whatever rows are listed. It says "no
+// changes" of a plan that was made and has none, which one with an error or with rows
+// left out may not be.
+func (v compactPlanView) tally() string {
 	p := v.Counts
-	p.Errored = v.Errored
-	// The tally counts them, those the view does not list too.
-	p.Invocations = append(slices.Clip(v.Invocations), make([]invocationView, v.LeftOut.NotListed["invocations"])...)
-	summary := appendDot(head, planCountsTally(p))
+	p.Errored, p.Invocations, p.unlisted = v.Errored, v.Invocations, v.LeftOut.NotListed["invocations"]
 	missing := 0
 	for _, n := range v.LeftOut.NotListed {
 		missing += n
 	}
-	if missing > 0 {
-		summary += dot() + styles.WarningStyle.Render(fmt.Sprintf("%d row(s) not listed", missing))
+	none := "no changes"
+	if v.Errored || missing > 0 {
+		none = ""
 	}
-	return lineWithDetail(msg, s, ss, summary, append(notes, v.detail()...), width)
+	out := planTally(p, none)
+	if missing > 0 {
+		out = appendDot(out, styles.WarningStyle.Render(fmt.Sprintf("%d row(s) not listed", missing)))
+	}
+	return out
 }
 
 // unmatchedNote says why a row's values are not printed, where a path it names as
 // sensitive is of none of them.
 func unmatchedNote(row string) string {
-	return styles.WarningStyle.Render("…(values of " + row + " not shown: it names a sensitive path it does not have)")
+	return styles.WarningStyle.Render("…(values of " + printable(row) + " not shown: it names a sensitive path it does not have)")
 }
 
 // detail is planDocDetail for the compact view: the same sections, in the same order.
@@ -129,7 +141,7 @@ func (v compactPlanView) detail() []string {
 	var detail []string
 	for i, r := range v.Changes {
 		if i == maxPlanRows {
-			detail = append(detail, moreChanges(len(v.Changes)-i))
+			detail = append(detail, moreChangesByKind(v.Changes[i:], func(r compactRowView) []string { return r.Actions }))
 			break
 		}
 		detail = append(detail, r.header())
@@ -144,7 +156,11 @@ func (v compactPlanView) detail() []string {
 	}
 	var lines []string
 	for _, r := range v.Drift {
-		lines = append(lines, "  "+driftHeader(r.Address, r.Deposed, r.does("delete")))
+		header := driftHeader(r.Address, r.Deposed, r.does("delete"))
+		if r.Identity != nil {
+			header += identityNote()
+		}
+		lines = append(lines, "  "+header)
 		lines = append(lines, r.lines("    ")...)
 	}
 	add("changed outside Turf", "drift", lines)
@@ -177,16 +193,11 @@ func (v compactPlanView) detail() []string {
 // notListed says how many rows of a list the view does not have; of the changes, how
 // many of each kind.
 func (v compactPlanView) notListed(list, indent string) []string {
-	total, kinds := v.LeftOut.NotListed[list], []string{}
-	for _, key := range slices.Sorted(maps.Keys(v.LeftOut.NotListed)) {
+	total, kinds := v.LeftOut.NotListed[list], map[string]int{}
+	for key, n := range v.LeftOut.NotListed {
 		if actions, ok := strings.CutPrefix(key, list+": "); ok {
-			n := v.LeftOut.NotListed[key]
 			total += n
-			label, _, _ := planAction(strings.Split(actions, ", "))
-			if label == "no-op" {
-				label = "move or import" // what a no-op is listed for
-			}
-			kinds = append(kinds, fmt.Sprintf("%d %s", n, label))
+			kinds[changeKind(strings.Split(actions, ", "))] += n
 		}
 	}
 	if total == 0 {
@@ -194,18 +205,63 @@ func (v compactPlanView) notListed(list, indent string) []string {
 	}
 	words := fmt.Sprintf("…(+%d not listed", total)
 	if len(kinds) > 0 {
-		words += ": " + strings.Join(kinds, ", ")
+		words += ": " + kindsWords(kinds)
 	}
 	return []string{indent + styles.WarningStyle.Render(words+")")}
 }
+
+// changeKind is what a change does, in a word: planAction's, and for a no-op what one is
+// listed for.
+func changeKind(actions []string) string {
+	label, _, _ := planAction(actions)
+	if label == "no-op" {
+		return "move or import"
+	}
+	return label
+}
+
+// kindsWords counts changes by kind, those that destroy something first.
+func kindsWords(kinds map[string]int) string {
+	first := []string{"destroy", "replace", "forget"}
+	order := slices.SortedFunc(maps.Keys(kinds), func(a, b string) int {
+		ia, ib := slices.Index(first, a), slices.Index(first, b)
+		if (ia < 0) != (ib < 0) {
+			return cmp.Compare(ib, ia) // the one that is in first
+		}
+		return cmp.Or(cmp.Compare(ia, ib), cmp.Compare(a, b))
+	})
+	words := make([]string, len(order))
+	for i, kind := range order {
+		words[i] = fmt.Sprintf("%d %s", kinds[kind], kind)
+	}
+	return strings.Join(words, ", ")
+}
+
+// moreChangesByKind is moreChanges with what the rows not printed do, so that one that
+// destroys or replaces something is not missed.
+func moreChangesByKind[R any](rows []R, actions func(R) []string) string {
+	kinds := map[string]int{}
+	for _, r := range rows {
+		kinds[changeKind(actions(r))]++
+	}
+	return styles.WarningStyle.Render(fmt.Sprintf("…(+%d more resource changes: %s)", len(rows), kindsWords(kinds)))
+}
+
+// identityNote says that a resource's identity changes. An identity is a whole object,
+// so it is named rather than spelled out.
+func identityNote() string { return dot() + muted("resource identity changes") }
 
 func (r compactRowView) does(action string) bool {
 	return len(r.Actions) == 1 && r.Actions[0] == action
 }
 
 func (r compactRowView) header() string {
-	return resourceChangeHeader(resourceChangeView{Address: r.Address, PreviousAddress: r.PreviousAddress, Deposed: r.Deposed,
+	header := resourceChangeHeader(resourceChangeView{Address: r.Address, PreviousAddress: r.PreviousAddress, Deposed: r.Deposed,
 		ActionReason: r.ActionReason, Change: changeView{Actions: r.Actions, ReplacePaths: r.ReplacePaths, Importing: r.Importing}}, "")
+	if r.Identity != nil {
+		header += identityNote()
+	}
+	return header
 }
 
 func (r compactRowView) lines(indent string) []string {
@@ -221,9 +277,9 @@ func (r compactRowView) valuesNotListed(indent string) []string {
 	if left("after", "diff", "unknown") {
 		words := "values"
 		if len(r.Changed) > 0 {
-			words += " of " + strings.Join(r.Changed, ", ")
+			words += " of " + printable(strings.Join(r.Changed, ", "))
 		} else if r.Name != "" {
-			words += " of " + r.Name
+			words += " of " + printable(r.Name)
 		}
 		lost = append(lost, words)
 	}
@@ -232,6 +288,9 @@ func (r compactRowView) valuesNotListed(indent string) []string {
 	}
 	if left("replace_paths") {
 		lost = append(lost, "what forces replacement")
+	}
+	if left("identity") {
+		lost = append(lost, "a change of the resource's identity")
 	}
 	if len(lost) == 0 {
 		return nil
@@ -517,6 +576,9 @@ func (r compactRowView) changes() []pathChange {
 		}
 		for k, v := range object {
 			if v != nil {
+				if strings.ContainsFunc(k, unprintable) {
+					k = stepPath(".", k)
+				}
 				out = append(out, pathChange{path: k, compactSides: compactSides{After: v}})
 			}
 		}
@@ -558,15 +620,15 @@ func pathChangeLines(changes []pathChange, indent string) []string {
 	slices.SortFunc(changes, func(a, b pathChange) int { return cmp.Compare(a.path, b.path) })
 	keys := make([]string, len(changes))
 	for i, c := range changes {
-		keys[i] = c.path
+		keys[i] = printable(c.path)
 	}
-	w := maxKeyWidth(keys)
+	heads := keyHeads(keys)
 	var out []string
 	for i, c := range changes {
 		if len(out) >= maxDiffLines {
 			return append(out, indent+muted(fmt.Sprintf("…(+%d more attrs)", len(changes)-i)))
 		}
-		head := muted(padRight(c.path, w) + " = ")
+		head := heads[i]
 		if c.path == "." {
 			head = "" // the object as a whole
 		}
@@ -580,7 +642,7 @@ func pathChangeLines(changes []pathChange, indent string) []string {
 			out = append(out, indent+update+" "+head+colored(fmtVal(c.After), styles.Accent))
 		case c.Before == nil && c.After == nil:
 			// An output that goes away: the view has its name alone.
-			out = append(out, indent+bold("-", styles.Error)+" "+muted(c.path))
+			out = append(out, indent+bold("-", styles.Error)+" "+muted(keys[i]))
 		case c.Before == nil:
 			out = append(out, renderValue(bold("+", styles.Success), head, c.After, nil, indent, styles.Success)...)
 		case c.After == nil:
@@ -594,7 +656,9 @@ func pathChangeLines(changes []pathChange, indent string) []string {
 				out = append(out, listChangeLines(head, c.compactSides, before, after, indent)...)
 				continue
 			}
-			out = append(out, renderValue("", update+" "+head, c.After, nil, indent, styles.Accent)...)
+			// A value of another shape: the old one, and the new one.
+			out = append(out, renderValue(bold("-", styles.Error), head, c.Before, nil, indent, styles.Error)...)
+			out = append(out, renderValue(bold("+", styles.Success), head, c.After, nil, indent, styles.Success)...)
 		}
 	}
 	return out
@@ -813,6 +877,12 @@ func renderPlanRows(msg *types.Message, s spinner.Spinner, ss service.SessionSta
 		return fallbackLine(msg, s, ss, width)
 	}
 	var notes []string
+	moved := 0
+	for _, rc := range v.Changes {
+		if rc.PreviousAddress != "" && rc.PreviousAddress != rc.Address {
+			moved++
+		}
+	}
 	for _, rows := range [][]resourceChangeView{v.Changes, v.Drift} {
 		for i := range rows {
 			rows[i].Change.annotated = true
@@ -824,5 +894,7 @@ func renderPlanRows(msg *types.Message, s spinner.Spinner, ss service.SessionSta
 	rest := showView{ResourceDrift: v.Drift, DeferredChanges: v.Deferred}
 	detail := append(append(notes, resourceChangeRows(v.Changes)...), planDocDetail(rest)...)
 	rest.ResourceChanges = v.Changes
-	return lineWithDetail(msg, s, ss, appendDot(head, planCountsTally(summarizePlanDoc(rest))), detail, width)
+	p := summarizePlanDoc(rest)
+	p.Moved = moved
+	return lineWithDetail(msg, s, ss, appendDot(head, planCountsTally(p)), detail, width)
 }

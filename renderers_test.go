@@ -1473,8 +1473,6 @@ func readTestdata(t *testing.T, name string) string {
 	return string(b)
 }
 
-// The recorded round-2 plan of fixture core: two creates whose ids are unknown until
-// apply, four no-ops, and one output change.
 // applyResult is an apply's result with this progress, invented to the shape of the
 // server's (1.8).
 func applyResult(outcome, round, progress, rounds string) string {
@@ -1546,8 +1544,11 @@ func TestConvergence_ProgressAfterTheApply(t *testing.T) {
 	if line := plainNorm(renderFor("turf_apply", gate, hiddenState{})); !strings.Contains(line, "round 2 · awaiting plan") || strings.Contains(line, "done") {
 		t.Fatalf("the gate's line is of its own round: %s", line)
 	}
-	wantInOrder(t, plainNorm(renderFor("turf_apply", gate, service.StaticSessionState{})),
-		"round 1 · applied · 3 applied", "landed acme_server.web", "round 2 · awaiting plan")
+	out := plainNorm(renderFor("turf_apply", gate, service.StaticSessionState{}))
+	wantInOrder(t, out, "round 1 · applied · 3 applied", "landed acme_server.web", "round 2 · awaiting plan")
+	if strings.Count(out, "landed") != 1 {
+		t.Fatalf("round 1's progress stands under round 1 alone:\n%s", out)
+	}
 
 	planning := applyResult("planning", "2", progress, `{"round":1,"status":"applied","applied":3},{"round":2,"status":"planning"}`)
 	if line := plainNorm(renderFor("turf_plan", planning, hiddenState{})); !strings.Contains(line, "round 2 · planning…") || strings.Contains(line, "done") {
@@ -1574,6 +1575,8 @@ func TestConvergence_NoProgress(t *testing.T) {
 	}
 }
 
+// The recorded round-2 plan of fixture core: two creates whose ids are unknown until
+// apply, four no-ops, and one output change.
 func TestShow_PlanDocument(t *testing.T) {
 	doc := readTestdata(t, "show-plan-core.json")
 	compact := plainNorm(renderWithArgs("turf_show", doc, `{"convergence_id":"p-5f3d7adf","round":2}`, hiddenState{}, 1))
