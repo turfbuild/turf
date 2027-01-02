@@ -60,7 +60,7 @@ func newExecCmd() *cobra.Command {
 				return err
 			}
 
-			rt, store, _, cleanup, err := createAgentRuntime(ctx, agentOpts{
+			rt, store, curator, cleanup, err := createAgentRuntime(ctx, agentOpts{
 				model:          flagModel,
 				baseURL:        flagModelBaseURL,
 				tmpDir:         flagTmpDir,
@@ -94,7 +94,7 @@ func newExecCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return runExecWith(ctx, rt, sess, execConfig{
+			return runExecWith(ctx, rt, sess, curator, execConfig{
 				autoApprove:   autoApprove,
 				outputJSON:    outputJSON,
 				hideToolCalls: hideToolCalls,

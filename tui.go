@@ -198,7 +198,11 @@ type execConfig struct {
 
 // runExecWith drives cagent's non-TUI runner with an explicit config. It is the
 // single headless entry point behind up/destroy and the `exec` subcommand.
-func runExecWith(ctx context.Context, rt runtime.Runtime, sess *session.Session, cfg execConfig) error {
+func runExecWith(ctx context.Context, rt runtime.Runtime, sess *session.Session, curator *sessionTitleCurator, cfg execConfig) error {
+	// cli.Run titles the session "Running agent"; the curator undoes that.
+	if curator != nil {
+		curator.headlessRun(sess.Title)
+	}
 	out := cli.NewPrinter(os.Stdout)
 	return cli.Run(ctx, out, cli.Config{
 		AppName:       appName,

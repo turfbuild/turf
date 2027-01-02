@@ -98,7 +98,7 @@ func newUpCmd() *cobra.Command {
 			if interactive {
 				return oneShotExit(runTUI(ctx, rt, sess, curator, prompt, true, true, worktreeBranch(wt)), failure)
 			}
-			return runExecWith(ctx, rt, sess, execConfig{
+			return runExecWith(ctx, rt, sess, curator, execConfig{
 				autoApprove: autoApprove,
 				messages:    []string{prompt},
 			})

@@ -767,6 +767,71 @@ func TestCuratorRetitlesAfterClear(t *testing.T) {
 	}
 }
 
+// TestCuratorTitlesAHeadlessRun: sessions run by cli.Run (exec, and up/destroy
+// through a pipe) were all titled "Running agent" in the /sessions browser,
+// runs that applied included: cli.Run sets that title, and the curator took it
+// for a person's. The curator now puts back the title the session had, and
+// titles the run's milestones from there.
+func TestCuratorTitlesAHeadlessRun(t *testing.T) {
+	ctx := context.Background()
+	// runStart is what runExecWith, cli.Run and the runtime do before the first
+	// event: the runner's title, then the persistence observer's store of the row.
+	runStart := func(t *testing.T, c *sessionTitleCurator, store session.Store, sess *session.Session) {
+		t.Helper()
+		c.headlessRun(sess.Title)
+		sess.SetTitle("Running agent")
+		if err := store.UpdateSession(ctx, sess); err != nil {
+			t.Fatalf("UpdateSession: %v", err)
+		}
+		c.OnRunStart(ctx, sess)
+	}
+	stored := func(t *testing.T, store session.Store, id string) string {
+		t.Helper()
+		got, err := store.GetSession(ctx, id)
+		if err != nil {
+			t.Fatalf("GetSession: %v", err)
+		}
+		return got.Title
+	}
+
+	t.Run("a new session is untitled, then titled by what it does", func(t *testing.T) {
+		store := newTestStore(t)
+		c := newSessionTitleCurator(store)
+		sess := session.New()
+		runStart(t, c, store, sess)
+		if got := stored(t, store, sess.ID); got != "" {
+			t.Errorf("title at the run's start = %q, want none", got)
+		}
+		c.OnEvent(ctx, sess, respEvent("turf_init", initOut("/x/core")))
+		c.OnEvent(ctx, sess, respEvent("turf_plan", awaiting("up", "p-1", 1, 6, 0, 0)))
+		if got, want := stored(t, store, sess.ID), "core · plan +6 ~0 -0"; got != want {
+			t.Errorf("title = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("a resumed session keeps a person's title", func(t *testing.T) {
+		store := newTestStore(t)
+		c := newSessionTitleCurator(store)
+		sess := session.New()
+		sess.SetTitle("Gate smoke")
+		runStart(t, c, store, sess)
+		c.OnEvent(ctx, sess, respEvent("turf_init", initOut("/x/core")))
+		if got := stored(t, store, sess.ID); got != "Gate smoke" {
+			t.Errorf("title = %q, want the one it had", got)
+		}
+	})
+
+	t.Run("in the TUI a title of those words is a person's", func(t *testing.T) {
+		c := newSessionTitleCurator(nil)
+		sess := session.New()
+		sess.SetTitle("Running agent")
+		c.OnRunStart(ctx, sess)
+		if sess.Title != "Running agent" {
+			t.Errorf("title = %q, want it left alone", sess.Title)
+		}
+	})
+}
+
 // TestTitleCuratorToolsExistOnServer is a drift guard: every tool the curator
 // keys on must be a real server tool (no stale names). Skips when the server
 // binary is absent (see serverTools in permissions_test.go).
