@@ -499,7 +499,7 @@ func createAgentRuntime(ctx context.Context, opts agentOpts) (runtime.Runtime, s
 	// locally-pulled DMR models and the models.dev catalog filtered by available
 	// credentials; switching is session-scoped (turf.yaml remains the persistent
 	// default). Reuses the same provider registry as the agent's own model.
-	rtOpts = append(rtOpts, runtime.WithModelSwitcherConfig(buildModelSwitcherConfig(ctx, turfCfg, modelRegistry, modelPick)))
+	rtOpts = append(rtOpts, runtime.WithModelSwitcherConfig(buildModelSwitcherConfig(ctx, turfCfg, modelRegistry, modelPick, resolved)))
 	if sessStore != nil {
 		rtOpts = append(rtOpts, runtime.WithSessionStore(sessStore))
 	}
