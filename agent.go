@@ -537,7 +537,35 @@ func createAgentRuntime(ctx context.Context, opts agentOpts) (runtime.Runtime, s
 	}
 	extSuccess = true // ownership of the external servers now belongs to cleanup
 
+	if sessStore == nil {
+		return storelessRuntime{rt}, nil, titleCurator, cleanup, nil
+	}
 	return rt, sessStore, titleCurator, cleanup, nil
+}
+
+// storelessRuntime is the runtime of a --no-session run. The runtime always
+// holds a session store (an in-memory one when it is given none, which its run
+// loop writes to), so the TUI's session commands saw a store under --no-session:
+// /sessions said "No previous sessions found", or opened an empty browser once
+// a message was sent. Reporting no store to the TUI is what makes them say "No
+// session store configured", as they are written to; the runtime goes on using
+// its in-memory store inside.
+type storelessRuntime struct {
+	runtime.Runtime
+}
+
+func (storelessRuntime) SessionStore() session.Store { return nil }
+
+// RefreshModelsCatalog forwards the local runtime's optional capability, which
+// the embedded interface does not carry (the TUI finds it by type assertion).
+func (r storelessRuntime) RefreshModelsCatalog(ctx context.Context) error {
+	refresher, ok := r.Runtime.(interface {
+		RefreshModelsCatalog(ctx context.Context) error
+	})
+	if !ok {
+		return runtime.ErrUnsupported
+	}
+	return refresher.RefreshModelsCatalog(ctx)
 }
 
 // modelProviderError wraps a model-provider construction failure with actionable

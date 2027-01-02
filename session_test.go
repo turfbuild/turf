@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 )
@@ -265,7 +267,7 @@ func TestCreateAgentRuntimeWiresSessionStore(t *testing.T) {
 
 	t.Run("no-session leaves store nil", func(t *testing.T) {
 		dbPath := filepath.Join(t.TempDir(), "sessions.db")
-		_, store, _, cleanup, err := createAgentRuntime(ctx, agentOpts{
+		rt, store, _, cleanup, err := createAgentRuntime(ctx, agentOpts{
 			model:         "openai/gpt-4o",
 			baseURL:       "http://127.0.0.1:1/v1",
 			noMemory:      true,
@@ -280,10 +282,36 @@ func TestCreateAgentRuntimeWiresSessionStore(t *testing.T) {
 		if store != nil {
 			t.Error("expected nil session store with --no-session")
 		}
+		// What the TUI's /sessions asks: it says "No session store configured"
+		// only when the runtime reports none. The runtime's own in-memory
+		// store used to show through here.
+		if rt.SessionStore() != nil {
+			t.Error("the runtime reports a session store with --no-session")
+		}
 		if _, err := os.Stat(dbPath); err == nil {
 			t.Error("session database was created despite --no-session")
 		}
 	})
+}
+
+// TestStorelessRuntimeReportsNoStore: under --no-session the TUI's session
+// commands (/sessions, star, delete) must find no store, so that they say "No
+// session store configured" instead of browsing the runtime's in-memory one.
+// The wrapper keeps the local runtime's optional model-catalog refresh.
+func TestStorelessRuntimeReportsNoStore(t *testing.T) {
+	var rt runtime.Runtime = storelessRuntime{}
+	if rt.SessionStore() != nil {
+		t.Error("storelessRuntime reports a session store")
+	}
+	refresher, ok := rt.(interface {
+		RefreshModelsCatalog(ctx context.Context) error
+	})
+	if !ok {
+		t.Fatal("storelessRuntime hides RefreshModelsCatalog from the TUI")
+	}
+	if err := refresher.RefreshModelsCatalog(context.Background()); !errors.Is(err, runtime.ErrUnsupported) {
+		t.Errorf("RefreshModelsCatalog over a runtime without it = %v, want ErrUnsupported", err)
+	}
 }
 
 // TestSessionSummariesReflectTurfSessions reproduces the data path the full
