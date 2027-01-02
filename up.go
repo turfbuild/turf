@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
 )
@@ -52,6 +53,9 @@ func newUpCmd() *cobra.Command {
 			// /sessions browser and can be continued later from chat) but takes
 			// no resume flag: each up run delivers a fresh /up runbook, so the
 			// store is only ever the sink here. The store handle is unused.
+			// On a terminal the lean TUI returns nil however the run ended, so the
+			// run's failure is observed here and decides the exit code below.
+			failure := &runFailure{}
 			rt, _, curator, cleanup, err := createAgentRuntime(ctx, agentOpts{
 				model:          flagModel,
 				baseURL:        flagModelBaseURL,
@@ -68,6 +72,7 @@ func newUpCmd() *cobra.Command {
 				logFormat:      flagLogFormat,
 				interactive:    interactive,
 				autoApprove:    autoApprove,
+				observers:      []runtime.EventObserver{failure},
 			})
 			if err != nil {
 				return err
@@ -91,7 +96,7 @@ func newUpCmd() *cobra.Command {
 			// messages. Seeding the prompt into the session too would double it.
 			sess := newSession(autoApprove)
 			if interactive {
-				return runTUI(ctx, rt, sess, curator, prompt, true, true, worktreeBranch(wt))
+				return oneShotExit(runTUI(ctx, rt, sess, curator, prompt, true, true, worktreeBranch(wt)), failure)
 			}
 			return runExecWith(ctx, rt, sess, execConfig{
 				autoApprove: autoApprove,

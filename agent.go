@@ -118,6 +118,9 @@ type agentOpts struct {
 	// plan-confirmation dialog (see userPromptToolset). It is the only way an
 	// unattended run approves anything that needs the user's yes.
 	autoApprove bool
+	// observers are added to the runtime's event observers, after the session
+	// title curator. up and destroy pass a runFailure here (see runfailure.go).
+	observers []runtime.EventObserver
 }
 
 // resolveMCPServer locates the turf-mcp-server binary. Resolution order:
@@ -510,6 +513,9 @@ func createAgentRuntime(ctx context.Context, opts agentOpts) (runtime.Runtime, s
 	// TUI can wire that emitter after the app is built.
 	titleCurator := newSessionTitleCurator(sessStore)
 	rtOpts = append(rtOpts, runtime.WithEventObserver(titleCurator))
+	for _, o := range opts.observers {
+		rtOpts = append(rtOpts, runtime.WithEventObserver(o))
+	}
 	rt, err := runtime.New(ctx, t, rtOpts...)
 	if err != nil {
 		if sessStore != nil {
