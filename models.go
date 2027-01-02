@@ -125,7 +125,15 @@ func selectModelConfig(ctx context.Context, cfg turfConfig, pick string, env env
 // declares no models. ModelsStore is left nil — the runtime builds its own lazy
 // models.dev store on first /model open — except under TURF_OFFLINE, where it
 // is a store that never fetches (offlineModelsStore).
-func buildModelSwitcherConfig(ctx context.Context, cfg turfConfig, reg *provider.Registry, pick string) *runtime.ModelSwitcherConfig {
+//
+// The picker marks one row as current: the session's own choice, else the row
+// named as the agent's default, and only a named model can be that. A pick that
+// is not a turf.yaml name (an inline --model / TURF_MODEL reference, or auto)
+// therefore marked no row at all. inForce, the model the pick resolved to, is
+// then listed under its provider/model reference and named as the default, so
+// the row of the model in force carries the mark; the catalog's row for the
+// same reference is dropped by the runtime as a duplicate.
+func buildModelSwitcherConfig(ctx context.Context, cfg turfConfig, reg *provider.Registry, pick string, inForce latest.ModelConfig) *runtime.ModelSwitcherConfig {
 	env := environment.NewDefaultProvider()
 	// Best-effort: resolve each first_available entry so the picker shows a
 	// concrete provider/model. Errors are ignored here — only the selected model
@@ -134,6 +142,12 @@ func buildModelSwitcherConfig(ctx context.Context, cfg turfConfig, reg *provider
 	models := cloneModels(cfg.Models)
 	syn := &latest.Config{Models: models, Providers: cfg.Providers}
 	_ = config.ResolveFirstAvailableModels(ctx, syn, cfg.ModelsGateway, env)
+	if _, named := syn.Models[pick]; !named && inForce.Provider != "" && inForce.Model != "" {
+		pick = inForce.Provider + "/" + inForce.Model
+		if _, named := syn.Models[pick]; !named {
+			syn.Models[pick] = inForce
+		}
+	}
 	msc := &runtime.ModelSwitcherConfig{
 		Models:             syn.Models,
 		Providers:          cfg.Providers,

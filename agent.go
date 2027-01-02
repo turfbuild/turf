@@ -118,6 +118,9 @@ type agentOpts struct {
 	// plan-confirmation dialog (see userPromptToolset). It is the only way an
 	// unattended run approves anything that needs the user's yes.
 	autoApprove bool
+	// observers are added to the runtime's event observers, after the session
+	// title curator. up and destroy pass a runFailure here (see runfailure.go).
+	observers []runtime.EventObserver
 }
 
 // resolveMCPServer locates the turf-mcp-server binary. Resolution order:
@@ -496,7 +499,7 @@ func createAgentRuntime(ctx context.Context, opts agentOpts) (runtime.Runtime, s
 	// locally-pulled DMR models and the models.dev catalog filtered by available
 	// credentials; switching is session-scoped (turf.yaml remains the persistent
 	// default). Reuses the same provider registry as the agent's own model.
-	rtOpts = append(rtOpts, runtime.WithModelSwitcherConfig(buildModelSwitcherConfig(ctx, turfCfg, modelRegistry, modelPick)))
+	rtOpts = append(rtOpts, runtime.WithModelSwitcherConfig(buildModelSwitcherConfig(ctx, turfCfg, modelRegistry, modelPick, resolved)))
 	if sessStore != nil {
 		rtOpts = append(rtOpts, runtime.WithSessionStore(sessStore))
 	}
@@ -510,6 +513,9 @@ func createAgentRuntime(ctx context.Context, opts agentOpts) (runtime.Runtime, s
 	// TUI can wire that emitter after the app is built.
 	titleCurator := newSessionTitleCurator(sessStore)
 	rtOpts = append(rtOpts, runtime.WithEventObserver(titleCurator))
+	for _, o := range opts.observers {
+		rtOpts = append(rtOpts, runtime.WithEventObserver(o))
+	}
 	rt, err := runtime.New(ctx, t, rtOpts...)
 	if err != nil {
 		if sessStore != nil {
@@ -531,7 +537,35 @@ func createAgentRuntime(ctx context.Context, opts agentOpts) (runtime.Runtime, s
 	}
 	extSuccess = true // ownership of the external servers now belongs to cleanup
 
+	if sessStore == nil {
+		return storelessRuntime{rt}, nil, titleCurator, cleanup, nil
+	}
 	return rt, sessStore, titleCurator, cleanup, nil
+}
+
+// storelessRuntime is the runtime of a --no-session run. The runtime always
+// holds a session store (an in-memory one when it is given none, which its run
+// loop writes to), so the TUI's session commands saw a store under --no-session:
+// /sessions said "No previous sessions found", or opened an empty browser once
+// a message was sent. Reporting no store to the TUI is what makes them say "No
+// session store configured", as they are written to; the runtime goes on using
+// its in-memory store inside.
+type storelessRuntime struct {
+	runtime.Runtime
+}
+
+func (storelessRuntime) SessionStore() session.Store { return nil }
+
+// RefreshModelsCatalog forwards the local runtime's optional capability, which
+// the embedded interface does not carry (the TUI finds it by type assertion).
+func (r storelessRuntime) RefreshModelsCatalog(ctx context.Context) error {
+	refresher, ok := r.Runtime.(interface {
+		RefreshModelsCatalog(ctx context.Context) error
+	})
+	if !ok {
+		return runtime.ErrUnsupported
+	}
+	return refresher.RefreshModelsCatalog(ctx)
 }
 
 // modelProviderError wraps a model-provider construction failure with actionable

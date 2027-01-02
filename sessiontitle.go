@@ -50,6 +50,27 @@ type sessionTitleCurator struct {
 	// emit, when set by the interactive TUI, live-refreshes the title. nil in
 	// headless runs, where the store write is the only sink.
 	emit func(string)
+	// headless and titleBefore: see headlessRun.
+	headless    bool
+	titleBefore string
+}
+
+// headlessRunTitle is what cagent's non-TUI runner (cli.Run) titles every
+// session it runs, whatever title the session had.
+const headlessRunTitle = "Running agent"
+
+// headlessRun is called before a run through cli.Run (exec, and up/destroy
+// without a terminal) with the session's title as it stands. cli.Run then
+// overwrites the title with headlessRunTitle, which the curator would take for
+// a person's and never replace: every such session read "Running agent" in the
+// /sessions browser, runs that applied included, and a resumed session lost
+// its title. OnRunStart puts the earlier title back (none, for a new session),
+// and the run's milestones title it from there as in the TUI.
+func (c *sessionTitleCurator) headlessRun(titleBefore string) {
+	c.mu.Lock()
+	c.headless = true
+	c.titleBefore = titleBefore
+	c.mu.Unlock()
 }
 
 // titleCuratorTools are the turf tool results ingest inspects. Kept as an
@@ -84,7 +105,7 @@ func (c *sessionTitleCurator) setEmitter(emit func(string)) {
 // on a delegated sub-session, whose tool activity must not retitle the user's
 // session. OnRunStart fires on every top-level turn, so the reset is gated on an
 // actual ID change to keep the digest stable across a single session's turns.
-func (c *sessionTitleCurator) OnRunStart(_ context.Context, sess *session.Session) {
+func (c *sessionTitleCurator) OnRunStart(ctx context.Context, sess *session.Session) {
 	if sess.IsSubSession() {
 		return
 	}
@@ -93,7 +114,14 @@ func (c *sessionTitleCurator) OnRunStart(_ context.Context, sess *session.Sessio
 		c.rootID = sess.ID
 		c.digest = titleDigest{}
 	}
+	restore := c.headless && sess.Title == headlessRunTitle
+	before := c.titleBefore
 	c.mu.Unlock()
+	if restore {
+		// The runtime's persistence observer runs before this one and has just
+		// stored the runner's title with the session's row.
+		c.setTitle(ctx, sess, before)
+	}
 }
 
 // OnEvent digests a turf tool result and, when it changes the composed title,

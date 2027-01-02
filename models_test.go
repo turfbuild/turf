@@ -7,6 +7,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/model/provider/providers"
+	"github.com/docker/docker-agent/pkg/runtime"
 )
 
 // stubEnv is a deterministic environment.Provider for credential-based selection
@@ -189,7 +190,7 @@ func TestBuildModelSwitcherConfig(t *testing.T) {
 		Models:    map[string]latest.ModelConfig{"fast": {Provider: "google", Model: "gemini-3.5-flash"}},
 		Providers: map[string]latest.ProviderConfig{"custom": {BaseURL: "http://x"}},
 	}
-	sw := buildModelSwitcherConfig(ctx, cfg, providers.NewDefaultRegistry(), "fast")
+	sw := buildModelSwitcherConfig(ctx, cfg, providers.NewDefaultRegistry(), "fast", cfg.Models["fast"])
 	if sw.AgentDefaultModels[turfAgentName] != "fast" {
 		t.Errorf("AgentDefaultModels[%q] = %q, want fast", turfAgentName, sw.AgentDefaultModels[turfAgentName])
 	}
@@ -204,12 +205,65 @@ func TestBuildModelSwitcherConfig(t *testing.T) {
 	}
 }
 
+// TestModelSwitcherMarksTheModelInForce: with --model or TURF_MODEL naming an
+// inline provider/model (or auto), the /model picker marked no row as current.
+// The picker marks the agent's default, which must be one of the switcher's
+// named models, so the model in force is listed under its reference.
+func TestModelSwitcherMarksTheModelInForce(t *testing.T) {
+	ctx := context.Background()
+	cfg := turfConfig{
+		Models: map[string]latest.ModelConfig{"fast": {Provider: "google", Model: "gemini-3.5-flash"}},
+	}
+	haiku := latest.ModelConfig{Provider: "anthropic", Model: "claude-haiku-5-5"}
+	// marked is the row the picker marks: what the runtime's AvailableModels and
+	// DecorateModelChoices make of the switcher's models when the session has
+	// chosen no model of its own.
+	marked := func(sw *runtime.ModelSwitcherConfig) []string {
+		var choices []runtime.ModelChoice
+		for name := range sw.Models {
+			choices = append(choices, runtime.ModelChoice{Name: name, Ref: name, IsDefault: name == sw.AgentDefaultModels[turfAgentName]})
+		}
+		var refs []string
+		for _, c := range runtime.DecorateModelChoices(choices, "", nil) {
+			if c.IsCurrent {
+				refs = append(refs, c.Ref)
+			}
+		}
+		return refs
+	}
+
+	for _, tc := range []struct {
+		name, pick string
+		inForce    latest.ModelConfig
+		want       string
+	}{
+		{"an inline reference", "anthropic/claude-haiku-5-5", haiku, "anthropic/claude-haiku-5-5"},
+		{"auto", autoModelRef, haiku, "anthropic/claude-haiku-5-5"},
+		{"a named model", "fast", cfg.Models["fast"], "fast"},
+		{"an inline reference to a named model's own", "google/gemini-3.5-flash", cfg.Models["fast"], "google/gemini-3.5-flash"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sw := buildModelSwitcherConfig(ctx, cfg, providers.NewDefaultRegistry(), tc.pick, tc.inForce)
+			got := marked(sw)
+			if len(got) != 1 || got[0] != tc.want {
+				t.Errorf("the picker marks %v, want [%s]", got, tc.want)
+			}
+			if mc := sw.Models[tc.want]; mc.Provider != tc.inForce.Provider || mc.Model != tc.inForce.Model {
+				t.Errorf("Models[%q] = %s/%s, want the model in force", tc.want, mc.Provider, mc.Model)
+			}
+		})
+	}
+	if _, ok := cfg.Models["anthropic/claude-haiku-5-5"]; ok {
+		t.Error("the caller's turf.yaml models were written to")
+	}
+}
+
 // Under TURF_OFFLINE the switcher carries a store of its own, and that store
 // answers from the built-in snapshot without a fetch.
 func TestBuildModelSwitcherConfigOffline(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv(offlineEnv, "1")
-	msc := buildModelSwitcherConfig(t.Context(), turfConfig{}, providers.NewDefaultRegistry(), "anthropic/claude-sonnet-5")
+	msc := buildModelSwitcherConfig(t.Context(), turfConfig{}, providers.NewDefaultRegistry(), "anthropic/claude-sonnet-5", latest.ModelConfig{})
 	if msc.ModelsStore == nil {
 		t.Fatal("ModelsStore is nil under TURF_OFFLINE: the runtime would build one that fetches models.dev")
 	}
@@ -219,7 +273,7 @@ func TestBuildModelSwitcherConfigOffline(t *testing.T) {
 	}
 
 	t.Setenv(offlineEnv, "0")
-	if msc := buildModelSwitcherConfig(t.Context(), turfConfig{}, providers.NewDefaultRegistry(), "anthropic/claude-sonnet-5"); msc.ModelsStore != nil {
+	if msc := buildModelSwitcherConfig(t.Context(), turfConfig{}, providers.NewDefaultRegistry(), "anthropic/claude-sonnet-5", latest.ModelConfig{}); msc.ModelsStore != nil {
 		t.Error("ModelsStore is set with TURF_OFFLINE=0")
 	}
 }
